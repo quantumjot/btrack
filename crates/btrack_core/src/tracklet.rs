@@ -108,13 +108,9 @@ impl Tracklet {
         trimmed
     }
 
-    /// Current predicted position and covariance for future linkages.
+    /// One-step-ahead predicted measurement `(H A x_hat)` and innovation covariance `(H (A P A^T + Q) H^T + R)`.
     pub fn predict(&self) -> Prediction {
-        let p = self.motion_model.predict();
-        let mu_vec3 = self.position() + self.motion_model.motion_vector;
-        let mu = nalgebra::DVector::from_row_slice(mu_vec3.as_slice());
-        let covar = p.covar.view((0, 0), (3, 3)).into_owned();
-        Prediction::new(mu, covar)
+        self.motion_model.predict_measurement()
     }
 
     #[inline]

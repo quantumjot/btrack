@@ -296,6 +296,7 @@ impl BayesianTracker {
         };
 
         let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
+        let is_2d = self.volume.is_2d();
 
         let mut lambda = vec![0.0; n_obs];
 
@@ -334,6 +335,7 @@ impl BayesianTracker {
                         &inv_denom,
                         &obj_positions[row],
                         self.config.accuracy,
+                        is_2d,
                     );
 
                     if self.config.disallow_metaphase_anaphase_linking
@@ -412,6 +414,7 @@ impl BayesianTracker {
         };
 
         let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
+        let is_2d = self.volume.is_2d();
 
         for (col, &trk_idx) in self.active_indices.iter().enumerate() {
             let trk = &self.manager.tracks[trk_idx];
@@ -465,6 +468,7 @@ impl BayesianTracker {
                         &inv_denom,
                         &obj_positions[idx],
                         self.config.accuracy,
+                        is_2d,
                     );
 
                     if self.config.disallow_metaphase_anaphase_linking

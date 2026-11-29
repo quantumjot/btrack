@@ -127,7 +127,7 @@ impl MotionModel {
         }
     }
 
-    /// Returns the current state estimate and covariance.
+    /// Returns the current filtered state estimate `(x_hat, P)`.
     pub fn predict(&self) -> Prediction {
         match &self.storage {
             KalmanStorage::Fixed6x3 { x_hat, p, .. } => Prediction::new(
@@ -135,6 +135,60 @@ impl MotionModel {
                 DMatrix::from_column_slice(6, 6, p.as_slice()),
             ),
             KalmanStorage::Dynamic { x_hat, p, .. } => Prediction::new(x_hat.clone(), p.clone()),
+        }
+    }
+
+    /// Computes the true one-step-ahead measurement prediction and innovation covariance:
+    /// * Prior state: `x_pred = A * x_hat`
+    /// * Prior covariance: `P_pred = A * P * A^T + Q`
+    /// * Predicted measurement: `z_pred = H * x_pred` (padded to 3D)
+    /// * Innovation covariance: `S = H * P_pred * H^T + R` (3x3, padded with 1.0 on unused diagonal)
+    pub fn predict_measurement(&self) -> Prediction {
+        match &self.storage {
+            KalmanStorage::Fixed6x3 {
+                a,
+                h,
+                p,
+                q,
+                r,
+                x_hat,
+            } => {
+                let x_pred = *a * *x_hat;
+                let p_pred = *a * *p * a.transpose() + *q;
+                let z_pred = *h * x_pred;
+                let s = *h * p_pred * h.transpose() + *r;
+                Prediction::new(
+                    DVector::from_column_slice(z_pred.as_slice()),
+                    DMatrix::from_column_slice(3, 3, s.as_slice()),
+                )
+            }
+            KalmanStorage::Dynamic {
+                a,
+                h,
+                p,
+                q,
+                r,
+                x_hat,
+                ..
+            } => {
+                let x_pred = a * x_hat;
+                let p_pred = a * p * a.transpose() + q;
+                let z_pred = h * &x_pred;
+                let s = h * &p_pred * h.transpose() + r;
+
+                let mut mu = DVector::zeros(3);
+                for i in 0..self.measurements.min(3) {
+                    mu[i] = z_pred[i];
+                }
+                let mut covar = DMatrix::identity(3, 3);
+                let dims = self.measurements.min(3);
+                for i in 0..dims {
+                    for j in 0..dims {
+                        covar[(i, j)] = s[(i, j)];
+                    }
+                }
+                Prediction::new(mu, covar)
+            }
         }
     }
 
@@ -332,5 +386,43 @@ mod tests {
             }
         }
         assert!((fixed.motion_vector - dynamic.motion_vector).norm() < 1e-12);
+    }
+
+    #[test]
+    fn test_predict_measurement_propagates_state_and_innovation_covariance() {
+        let mut a = DMatrix::identity(6, 6);
+        a[(0, 3)] = 1.0;
+        a[(1, 4)] = 1.0;
+        a[(2, 5)] = 1.0;
+
+        let mut h = DMatrix::zeros(3, 6);
+        h[(0, 0)] = 1.0;
+        h[(1, 1)] = 1.0;
+        h[(2, 2)] = 1.0;
+
+        let p = DMatrix::identity(6, 6) * 2.0;
+        let r = DMatrix::identity(3, 3) * 0.5;
+        let q = DMatrix::identity(6, 6) * 0.25;
+
+        let mut model = MotionModel::new(a, h, p, r, q);
+        model.setup(&TrackObject::new(0, 10.0, 0.0, 0.0, 0));
+
+        // Initial innovation variance along x: P_xx + P_vxvx + Q_xx + R_xx = 2 + 2 + 0.25 + 0.5 = 4.75
+        let pred0 = model.predict_measurement();
+        assert!((pred0.mu[0] - 10.0).abs() < 1e-12);
+        assert!((pred0.covar[(0, 0)] - 4.75).abs() < 1e-12);
+
+        // After moving +2 in x, predicted next x should extrapolate beyond filtered x
+        model.update(&TrackObject::new(1, 12.0, 0.0, 0.0, 1));
+        let filtered = model.predict();
+        let pred1 = model.predict_measurement();
+        assert!(pred1.mu[0] > filtered.mu[0], "Predicted mean should extrapolate with velocity");
+        assert!(pred1.covar[(0, 0)] > filtered.covar[(0, 0)], "Innovation covariance must exceed filtered P");
+
+        // During a dummy frame, innovation variance should grow further
+        let dummy = TrackObject::new_dummy(2, pred1.mu[0], pred1.mu[1], pred1.mu[2]);
+        model.update(&dummy);
+        let pred2 = model.predict_measurement();
+        assert!(pred2.covar[(0, 0)] > pred1.covar[(0, 0)], "Uncertainty should grow across dummy frames");
     }
 }

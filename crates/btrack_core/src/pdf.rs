@@ -59,16 +59,21 @@ pub fn precompute_erf_inv_denom(pred: &Prediction) -> [f64; 3] {
 }
 
 /// Fast multivariate erf calculation using precomputed means and inverse denominators.
+///
+/// When `is_2d` is true, integrates over `(x, y)` only so flat 2D datasets are not
+/// scaled down by an arbitrary z-axis variance.
 #[inline]
 pub fn multivariate_erf_fast(
     mu: &[f64; 3],
     inv_denom: &[f64; 3],
     obj_pos: &[f64; 3],
     accuracy: f64,
+    is_2d: bool,
 ) -> f64 {
+    let n_dims = if is_2d { 2 } else { 3 };
     let mut phi = 1.0;
 
-    for axis in 0..3 {
+    for axis in 0..n_dims {
         let d_x = obj_pos[axis] - mu[axis];
         let phi_x = erf((d_x + accuracy) * inv_denom[axis])
             - erf((d_x - accuracy) * inv_denom[axis]);
@@ -240,5 +245,29 @@ mod tests {
 
         // Missing features -> neutral (1.0)
         assert_eq!(vmf_likelihood_ratio(&[], &f1, kappa), 1.0);
+    }
+
+    #[test]
+    fn test_multivariate_erf_fast_2d_invariant_to_z_variance() {
+        let mu = [10.0, 10.0, 0.0];
+        let pos = [10.5, 10.0, 0.0];
+
+        let mut cov_a = DMatrix::zeros(3, 3);
+        cov_a[(0, 0)] = 4.0;
+        cov_a[(1, 1)] = 4.0;
+        cov_a[(2, 2)] = 1.0;
+
+        let mut cov_b = cov_a.clone();
+        cov_b[(2, 2)] = 100.0;
+
+        let inv_a = precompute_erf_inv_denom(&Prediction::new(DVector::from_vec(mu.to_vec()), cov_a));
+        let inv_b = precompute_erf_inv_denom(&Prediction::new(DVector::from_vec(mu.to_vec()), cov_b));
+
+        let p_2d_a = multivariate_erf_fast(&mu, &inv_a, &pos, 2.0, true);
+        let p_2d_b = multivariate_erf_fast(&mu, &inv_b, &pos, 2.0, true);
+        assert!((p_2d_a - p_2d_b).abs() < 1e-12, "2D erf must be invariant to z variance");
+
+        let p_3d_a = multivariate_erf_fast(&mu, &inv_a, &pos, 2.0, false);
+        assert!(p_2d_a > p_3d_a, "2D erf should not be attenuated by flat z-axis factor");
     }
 }

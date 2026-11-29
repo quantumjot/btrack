@@ -287,14 +287,12 @@ impl TrackManager {
                     break;
                 };
 
-                let (next_objects, next_kalman, next_pred, next_fate, next_c1, next_c2) = {
+                let (next_objects, next_fate, next_c1, next_c2) = {
                     let next_trk = &mut self.tracks[next_idx];
                     next_trk.remove_flag = true;
                     next_trk.renamed_id = parent_id;
                     (
                         std::mem::take(&mut next_trk.track),
-                        std::mem::take(&mut next_trk.kalman),
-                        std::mem::take(&mut next_trk.prediction),
                         next_trk.fate,
                         next_trk.child_one,
                         next_trk.child_two,
@@ -302,9 +300,10 @@ impl TrackManager {
                 };
 
                 let p_trk = &mut self.tracks[parent_idx];
-                p_trk.track.extend(next_objects);
-                p_trk.kalman.extend(next_kalman);
-                p_trk.prediction.extend(next_pred);
+                // Re-run Kalman filtering continuously across spliced observations
+                for obj in next_objects {
+                    p_trk.append(obj, true);
+                }
                 p_trk.fate = next_fate;
                 if next_c1 != 0 && next_c2 != 0 {
                     p_trk.child_one = next_c1;

@@ -131,8 +131,9 @@ impl<'a> HypothesisEngine<'a> {
     }
 
     fn p_fp(&self, trk: &Tracklet) -> f64 {
-        let len = 1 + trk.duration();
-        self.params.segmentation_miss_rate.powi(len as i32)
+        // Count only real (non-dummy) observations so interpolated gaps do not inflate TP confidence
+        let n_real = trk.track.iter().filter(|o| !o.dummy).count().max(1);
+        self.params.segmentation_miss_rate.powi(n_real as i32)
     }
 
     fn p_tp(&self, trk: &Tracklet) -> f64 {
@@ -188,7 +189,7 @@ impl<'a> HypothesisEngine<'a> {
         1.0 - self.params.apoptosis_rate.powi(n_apoptosis as i32)
     }
 
-    fn p_link(&self, trk1: &Tracklet, trk2: &Tracklet, d: f64) -> f64 {
+    fn p_link(&self, trk1: &Tracklet, trk2: &Tracklet, d: f64, dt: f64) -> f64 {
         let mut penalty = 1.0;
         let last_label = trk1.track.last().unwrap().label;
         let first_label = trk2.track.first().unwrap().label;
@@ -200,12 +201,22 @@ impl<'a> HypothesisEngine<'a> {
             penalty = 10.0;
         }
 
-        (-d * penalty / self.params.lambda_link).exp()
+        let time_penalty = if self.params.lambda_time > 0.0 {
+            (dt - 1.0).max(0.0) / self.params.lambda_time
+        } else {
+            0.0
+        };
+
+        (-d * penalty / self.params.lambda_link - time_penalty).exp()
     }
 
     fn p_branch(&self, trk: &Tracklet, c0: &Tracklet, c1: &Tracklet) -> f64 {
-        let d_c0 = c0.track.first().unwrap().position() - trk.track.last().unwrap().position();
-        let d_c1 = c1.track.first().unwrap().position() - trk.track.last().unwrap().position();
+        let parent_last = trk.track.last().unwrap();
+        let c0_first = c0.track.first().unwrap();
+        let c1_first = c1.track.first().unwrap();
+
+        let d_c0 = c0_first.position() - parent_last.position();
+        let d_c1 = c1_first.position() - parent_last.position();
 
         let norm_c0 = d_c0.norm();
         let norm_c1 = d_c1.norm();
@@ -215,9 +226,25 @@ impl<'a> HypothesisEngine<'a> {
             0.0
         };
 
-        let parent_label = trk.track.last().unwrap().label;
-        let c0_label = c0.track.first().unwrap().label;
-        let c1_label = c1.track.first().unwrap().label;
+        let mean_dist = 0.5 * (norm_c0 + norm_c1);
+        let dist_penalty = if self.params.lambda_branch > 0.0 {
+            mean_dist / self.params.lambda_branch
+        } else {
+            0.0
+        };
+
+        let dt_c0 = c0_first.t.saturating_sub(parent_last.t) as f64;
+        let dt_c1 = c1_first.t.saturating_sub(parent_last.t) as f64;
+        let mean_dt_excess = 0.5 * ((dt_c0 - 1.0).max(0.0) + (dt_c1 - 1.0).max(0.0));
+        let time_penalty = if self.params.lambda_time > 0.0 {
+            mean_dt_excess / self.params.lambda_time
+        } else {
+            0.0
+        };
+
+        let parent_label = parent_last.label;
+        let c0_label = c0_first.label;
+        let c1_label = c1_first.label;
 
         let weight = if parent_label == ObjectStateLabel::Metaphase as u32 {
             if c0_label == ObjectStateLabel::Anaphase as u32 && c1_label == ObjectStateLabel::Anaphase as u32 {
@@ -236,11 +263,11 @@ impl<'a> HypothesisEngine<'a> {
             let n_apop_c1 = self.count_apoptosis(c1);
             let weight =
                 5.0 + 10.0 * self.p_dead(c0, n_apop_c0) + 10.0 * self.p_dead(c1, n_apop_c1);
-            return (-weight / (2.0 * self.params.lambda_branch)).exp();
+            return (-weight / (2.0 * self.params.lambda_branch) - dist_penalty - time_penalty).exp();
         };
 
         let daughter_angle = 1.0 - ((1.0 - statrs::function::erf::erf(dot_product * 3.0)) / 2.0);
-        (-weight * daughter_angle / (2.0 * self.params.lambda_branch)).exp()
+        (-weight * daughter_angle / (2.0 * self.params.lambda_branch) - dist_penalty - time_penalty).exp()
     }
 
     /// Evaluates and generates all association hypotheses for tracks in the manager.
@@ -361,7 +388,7 @@ impl<'a> HypothesisEngine<'a> {
                 }
 
                 if self.hypothesis_allowed(HypothesisType::Link) {
-                    let p_lnk = self.p_link(trk, cand_trk, d);
+                    let p_lnk = self.p_link(trk, cand_trk, d, dt);
                     let score = safe_log(p_lnk) + log_p_tp_half + 0.5 * safe_log(self.p_tp(cand_trk));
                     let mut h = Hypothesis::new(HypothesisType::Link, trk.id, score);
                     h.link_id = cand_trk.id;
@@ -460,11 +487,50 @@ mod tests {
         let engine = HypothesisEngine::new(params.clone(), &vol, (0, 10));
 
         let p = engine.p_branch(&parent, &c0, &c1);
-        let expected = (-5.0 / (2.0 * params.lambda_branch)).exp();
+        // mean_dist = 10.0, dt = 1 for both daughters -> dist_penalty = 10.0 / lambda_branch, time_penalty = 0.0
+        let expected = (-5.0 / (2.0 * params.lambda_branch) - 10.0 / params.lambda_branch).exp();
         assert!(
             (p - expected).abs() < 1e-12,
             "Non-mitotic branch should not multiply by daughter_angle: got {p}, expected {expected}"
         );
+
+        // Closer daughters should score strictly higher than distant daughters at the same angle
+        let c0_near = Tracklet::new(4, TrackObject::new(4, 48.0, 50.0, 0.0, 1), 5, dummy_motion_model());
+        let c1_near = Tracklet::new(5, TrackObject::new(5, 52.0, 50.0, 0.0, 1), 5, dummy_motion_model());
+        let p_near = engine.p_branch(&parent, &c0_near, &c1_near);
+        assert!(p_near > p, "Closer daughters should receive higher branch probability");
+    }
+
+    #[test]
+    fn test_p_fp_ignores_dummy_observations() {
+        let mm = dummy_motion_model();
+        let mut trk = Tracklet::new(1, TrackObject::new(1, 50.0, 50.0, 0.0, 0), 5, mm);
+        trk.append_dummy(false);
+        trk.append_dummy(false);
+        trk.append(TrackObject::new(2, 51.0, 50.0, 0.0, 3), false);
+
+        let vol = ImagingVolume::new((0.0, 100.0), (0.0, 100.0), (0.0, 0.0));
+        let params = HypothesisParams::default();
+        let engine = HypothesisEngine::new(params.clone(), &vol, (0, 10));
+
+        // Only 2 real observations (t=0 and t=3), even though duration is 3
+        let expected = params.segmentation_miss_rate.powi(2);
+        assert!((engine.p_fp(&trk) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_p_link_penalizes_longer_time_gap() {
+        let mm = dummy_motion_model();
+        let t1 = Tracklet::new(1, TrackObject::new(1, 50.0, 50.0, 0.0, 0), 5, mm.clone());
+        let t2_near = Tracklet::new(2, TrackObject::new(2, 55.0, 50.0, 0.0, 1), 5, mm.clone());
+        let t2_late = Tracklet::new(3, TrackObject::new(3, 55.0, 50.0, 0.0, 4), 5, mm);
+
+        let vol = ImagingVolume::new((0.0, 100.0), (0.0, 100.0), (0.0, 0.0));
+        let engine = HypothesisEngine::new(HypothesisParams::default(), &vol, (0, 10));
+
+        let p_dt1 = engine.p_link(&t1, &t2_near, 5.0, 1.0);
+        let p_dt4 = engine.p_link(&t1, &t2_late, 5.0, 4.0);
+        assert!(p_dt1 > p_dt4, "Shorter time gap must score higher at equal distance");
     }
 
     #[test]

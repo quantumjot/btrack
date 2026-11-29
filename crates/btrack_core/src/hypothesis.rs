@@ -2,9 +2,11 @@
 
 use crate::hyperbin::HypercubeBin;
 use crate::manager::TrackManager;
+use crate::pdf::vmf_likelihood_ratio_fast;
 use crate::tracklet::Tracklet;
 use crate::types::{
-    HypothesisType, ImagingVolume, ObjectStateLabel, DEFAULT_LOW_PROBABILITY,
+    HypothesisType, ImagingVolume, ObjectStateLabel, DEFAULT_FEATURE_CONCENTRATION,
+    DEFAULT_LOW_PROBABILITY,
 };
 
 /// Parameters for hypothesis probability evaluation and candidate filtering.
@@ -24,6 +26,7 @@ pub struct HypothesisParams {
     pub apoptosis_rate: f64,
     pub relax: bool,
     pub hypotheses_to_generate: u32,
+    pub feature_concentration: f64,
 }
 
 impl Default for HypothesisParams {
@@ -43,6 +46,7 @@ impl Default for HypothesisParams {
             apoptosis_rate: 0.001,
             relax: true,
             hypotheses_to_generate: 0b1111111, // all allowed
+            feature_concentration: DEFAULT_FEATURE_CONCENTRATION,
         }
     }
 }
@@ -118,13 +122,20 @@ impl<'a> HypothesisEngine<'a> {
         self.volume.dist_from_border(&pos)
     }
 
+    /// Counts apoptotic observations near the end of a tracklet, tolerating up to 1 isolated
+    /// misclassified frame (stops after 2 consecutive non-apoptotic frames).
     fn count_apoptosis(&self, trk: &Tracklet) -> usize {
         let mut count = 0;
+        let mut non_apop_streak = 0;
         for obj in trk.track.iter().rev() {
             if obj.label == ObjectStateLabel::Apoptosis as u32 {
                 count += 1;
+                non_apop_streak = 0;
             } else {
-                break;
+                non_apop_streak += 1;
+                if non_apop_streak >= 2 {
+                    break;
+                }
             }
         }
         count
@@ -201,13 +212,36 @@ impl<'a> HypothesisEngine<'a> {
             penalty = 10.0;
         }
 
+        // Use Kalman velocity extrapolation over dt steps when tracklet has velocity history,
+        // taking min(raw_dist, pred_dist) so moving cells get full motion credit without
+        // penalizing cells that paused just before an occlusion.
+        let d_eff = if trk1.length() >= 2 && dt >= 1.0 {
+            let pred_pos = trk1.motion_model.predict_position_after(dt.round() as usize);
+            let pred_dist = (trk2.track.first().unwrap().position() - pred_pos).norm();
+            d.min(pred_dist)
+        } else {
+            d
+        };
+
         let time_penalty = if self.params.lambda_time > 0.0 {
             (dt - 1.0).max(0.0) / self.params.lambda_time
         } else {
             0.0
         };
 
-        (-d * penalty / self.params.lambda_link - time_penalty).exp()
+        let p_motion = (-d_eff * penalty / self.params.lambda_link - time_penalty).exp();
+
+        // Incorporate visual appearance similarity when both tracklets carry EMA features
+        // (returns 1.0 neutrally when features are absent).
+        let p_visual = vmf_likelihood_ratio_fast(
+            &trk1.feature_ema,
+            trk1.feature_ema_norm,
+            &trk2.feature_ema,
+            trk2.feature_ema_norm,
+            self.params.feature_concentration,
+        );
+
+        p_motion * p_visual
     }
 
     fn p_branch(&self, trk: &Tracklet, c0: &Tracklet, c1: &Tracklet) -> f64 {
@@ -547,5 +581,44 @@ mod tests {
         let _hyps = engine.create(&mut mgr);
 
         assert!(mgr.graph_edges.iter().any(|e| e.source == 10 && e.target == 20 && e.edge_type == 1));
+    }
+
+    #[test]
+    fn test_count_apoptosis_tolerates_single_trailing_noise_frame() {
+        let mm = dummy_motion_model();
+        let mut trk = Tracklet::new(1, TrackObject::new(1, 50.0, 50.0, 0.0, 0), 5, mm);
+        for t in 1..=4 {
+            let mut o = TrackObject::new(t as i64 + 1, 50.0, 50.0, 0.0, t);
+            o.label = ObjectStateLabel::Apoptosis as u32;
+            trk.append(o, false);
+        }
+        // Single misclassified Null frame at the very end
+        let mut noise = TrackObject::new(10, 50.0, 50.0, 0.0, 5);
+        noise.label = ObjectStateLabel::Null as u32;
+        trk.append(noise, false);
+
+        let vol = ImagingVolume::new((0.0, 100.0), (0.0, 100.0), (0.0, 0.0));
+        let engine = HypothesisEngine::new(HypothesisParams::default(), &vol, (0, 10));
+        assert_eq!(engine.count_apoptosis(&trk), 4);
+    }
+
+    #[test]
+    fn test_p_link_uses_visual_features_when_present() {
+        let mm = dummy_motion_model();
+        let mut o1 = TrackObject::new(1, 50.0, 50.0, 0.0, 0);
+        o1.features = nalgebra::DVector::from_vec(vec![1.0, 0.0]);
+        let mut o2_same = TrackObject::new(2, 55.0, 50.0, 0.0, 1);
+        o2_same.features = nalgebra::DVector::from_vec(vec![1.0, 0.0]);
+        let mut o2_diff = TrackObject::new(3, 55.0, 50.0, 0.0, 1);
+        o2_diff.features = nalgebra::DVector::from_vec(vec![0.0, 1.0]);
+
+        let t1 = Tracklet::new(1, o1, 5, mm.clone());
+        let t2_same = Tracklet::new(2, o2_same, 5, mm.clone());
+        let t2_diff = Tracklet::new(3, o2_diff, 5, mm);
+
+        let vol = ImagingVolume::new((0.0, 100.0), (0.0, 100.0), (0.0, 0.0));
+        let engine = HypothesisEngine::new(HypothesisParams::default(), &vol, (0, 10));
+
+        assert!(engine.p_link(&t1, &t2_same, 5.0, 1.0) > engine.p_link(&t1, &t2_diff, 5.0, 1.0));
     }
 }

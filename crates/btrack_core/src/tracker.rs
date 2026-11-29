@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 use nalgebra::DMatrix;
+use rayon::prelude::*;
 
 use crate::hyperbin::ObjectBin;
 use crate::lap::{solve_partial_lap, LapEdge};
@@ -298,10 +299,10 @@ impl BayesianTracker {
 
         let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
         let is_2d = self.volume.is_2d();
+        let col_len = n_obs + 1;
 
-        let mut lambda = vec![0.0; n_obs];
-
-        for (col, &trk_idx) in self.active_indices.iter().enumerate() {
+        let compute_col = |col: usize, col_slice: &mut [f64]| {
+            let trk_idx = self.active_indices[col];
             let trk = &self.manager.tracks[trk_idx];
 
             let (mu, inv_denom, last_label) = if self.config.use_motion_features {
@@ -317,9 +318,13 @@ impl BayesianTracker {
             };
 
             let (last_features, trk_norm) = if self.config.use_visual_features {
-                let f = trk.track.last().unwrap().features.as_slice();
-                let n = feature_norm(f);
-                (Some(f), n)
+                if !trk.feature_ema.is_empty() {
+                    (Some(trk.feature_ema.as_slice()), trk.feature_ema_norm)
+                } else {
+                    let f = trk.track.last().unwrap().features.as_slice();
+                    let n = feature_norm(f);
+                    (Some(f), n)
+                }
             } else {
                 (None, 0.0)
             };
@@ -329,7 +334,6 @@ impl BayesianTracker {
             for (row, obj) in new_objects.iter().enumerate() {
                 let mut ratio = 1.0;
 
-                // Motion likelihood ratio
                 if self.config.use_motion_features {
                     let mut prob_assign = multivariate_erf_fast(
                         &mu,
@@ -350,7 +354,6 @@ impl BayesianTracker {
                     ratio *= prob_assign / p_not_assign_spatial;
                 }
 
-                // Visual features directional likelihood ratio (vMF density)
                 if let Some(lf) = last_features {
                     let ratio_visual = vmf_likelihood_ratio_fast(
                         lf,
@@ -362,24 +365,34 @@ impl BayesianTracker {
                     if self.config.use_motion_features {
                         ratio *= ratio_visual;
                     } else {
-                        // Compare visual likelihood against non-assignment clutter baseline
-                        // when motion features are disabled so matching observations can exceed Lambda_lost = 1.0.
                         ratio *= ratio_visual / p_not_assign_spatial;
                     }
                 }
 
-                lambda[row] = ratio;
+                col_slice[row] = ratio;
                 sum_lambda += ratio;
             }
 
-            // Normalizer S = Lambda_lost (1.0) + sum_i Lambda_i
-            let s = 1.0 + sum_lambda;
-            let inv_s = 1.0 / s;
-
-            for row in 0..n_obs {
-                belief[(row, col)] = lambda[row] * inv_s;
+            let inv_s = 1.0 / (1.0 + sum_lambda);
+            for v in col_slice.iter_mut().take(n_obs) {
+                *v *= inv_s;
             }
-            belief[(n_obs, col)] = 1.0 * inv_s;
+            col_slice[n_obs] = inv_s;
+        };
+
+        // DMatrix is column-major, so chunks of `n_obs + 1` correspond directly to columns.
+        if self.active_indices.len() >= 64 {
+            belief
+                .as_mut_slice()
+                .par_chunks_exact_mut(col_len)
+                .enumerate()
+                .for_each(|(col, col_slice)| compute_col(col, col_slice));
+        } else {
+            belief
+                .as_mut_slice()
+                .chunks_exact_mut(col_len)
+                .enumerate()
+                .for_each(|(col, col_slice)| compute_col(col, col_slice));
         }
     }
 
@@ -445,9 +458,13 @@ impl BayesianTracker {
             }
 
             let (last_features, trk_norm) = if self.config.use_visual_features {
-                let f = trk.track.last().unwrap().features.as_slice();
-                let n = feature_norm(f);
-                (Some(f), n)
+                if !trk.feature_ema.is_empty() {
+                    (Some(trk.feature_ema.as_slice()), trk.feature_ema_norm)
+                } else {
+                    let f = trk.track.last().unwrap().features.as_slice();
+                    let n = feature_norm(f);
+                    (Some(f), n)
+                }
             } else {
                 (None, 0.0)
             };
@@ -523,7 +540,12 @@ impl BayesianTracker {
 
         for (col, &trk_idx) in self.active_indices.iter().enumerate() {
             let p_lost = belief[(n_obs, col)].max(1e-300);
-            let trk_pos = self.manager.tracks[trk_idx].position();
+            let trk = &self.manager.tracks[trk_idx];
+            let gate_pos = if self.config.use_motion_features {
+                trk.predict().position()
+            } else {
+                trk.position()
+            };
 
             let mut best_obs: Option<usize> = None;
             let mut best_prob = p_lost;
@@ -531,7 +553,7 @@ impl BayesianTracker {
             for (row, obj) in new_objects.iter().enumerate() {
                 let p_obs = belief[(row, col)];
                 if p_obs > p_lost {
-                    let dist = (trk_pos - obj.position()).norm();
+                    let dist = (gate_pos - obj.position()).norm();
                     if dist <= self.config.max_search_radius {
                         edges.push(LapEdge {
                             track: col,

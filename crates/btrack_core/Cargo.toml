@@ -18,6 +18,7 @@ statrs = "0.17"
 hashbrown = "0.14"
 thiserror = "1.0"
 microlp = "0.8"
+rayon = "1.10"
 
 [features]
 default = []

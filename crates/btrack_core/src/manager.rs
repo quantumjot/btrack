@@ -300,8 +300,14 @@ impl TrackManager {
                 };
 
                 let p_trk = &mut self.tracks[parent_idx];
-                // Re-run Kalman filtering continuously across spliced observations
+                // Re-run Kalman filtering continuously across spliced observations,
+                // propagating prediction-only steps across any unobserved multi-frame gaps.
                 for obj in next_objects {
+                    if let Some(last) = p_trk.track.last() {
+                        if obj.t > last.t + 1 {
+                            p_trk.motion_model.propagate_time(obj.t - last.t - 1);
+                        }
+                    }
                     p_trk.append(obj, true);
                 }
                 p_trk.fate = next_fate;

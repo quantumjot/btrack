@@ -7,6 +7,7 @@ use microlp::{
     ComparisonOp, Error as MicroLpError, OptimizationDirection, Problem, SolutionStatus,
     SolveOptions, SolveOutcome,
 };
+use rayon::prelude::*;
 use thiserror::Error;
 
 use crate::hypothesis::Hypothesis;
@@ -301,6 +302,7 @@ impl<'a> TrackOptimiser<'a> {
         let mut all_selected: Vec<usize> = Vec::new();
         let mut total_objective = 0.0;
         let mut overall_status = OptimiserStatus::Optimal;
+        let mut milp_components: Vec<(&[usize], &[usize])> = Vec::new();
 
         for (root, tracks_in_comp) in &comp_tracks {
             let hyp_indices = match comp_hyps.get(root) {
@@ -387,7 +389,13 @@ impl<'a> TrackOptimiser<'a> {
                 continue;
             }
 
-            // Build local MILP for this connected component.
+            milp_components.push((tracks_in_comp.as_slice(), hyp_indices.as_slice()));
+        }
+
+        // Solve non-trivial connected components (in parallel when >= 2 components exist).
+        let solve_component = |tracks_in_comp: &[usize],
+                               hyp_indices: &[usize]|
+         -> Result<(Vec<usize>, f64, OptimiserStatus), OptimiserError> {
             let mut global_to_local_hyp: HashMap<usize, usize> =
                 HashMap::with_capacity(hyp_indices.len());
             let mut problem = Problem::new(OptimizationDirection::Maximize);
@@ -399,14 +407,12 @@ impl<'a> TrackOptimiser<'a> {
             }
 
             for &global_trk in tracks_in_comp {
-                // Outflow row
                 let out_terms: Vec<(microlp::Variable, f64)> = row_constraints[global_trk]
                     .iter()
                     .map(|(&global_k, &coeff)| (local_vars[global_to_local_hyp[&global_k]], coeff))
                     .collect();
                 problem.add_constraint(&out_terms, ComparisonOp::Eq, 1.0);
 
-                // Inflow row
                 let in_terms: Vec<(microlp::Variable, f64)> =
                     row_constraints[n_tracks + global_trk]
                         .iter()
@@ -439,23 +445,42 @@ impl<'a> TrackOptimiser<'a> {
 
             match outcome {
                 SolveOutcome::Solution(solution) => {
-                    if solution.status() == SolutionStatus::Feasible {
-                        overall_status = OptimiserStatus::Feasible;
-                    }
-                    total_objective += solution.objective();
+                    let status = match solution.status() {
+                        SolutionStatus::Optimal => OptimiserStatus::Optimal,
+                        SolutionStatus::Feasible => OptimiserStatus::Feasible,
+                    };
+                    let mut selected = Vec::new();
                     for (local_i, &v) in local_vars.iter().enumerate() {
                         if solution.var_value(v).round() >= 1.0 {
-                            all_selected.push(hyp_indices[local_i]);
+                            selected.push(hyp_indices[local_i]);
                         }
                     }
+                    Ok((selected, solution.objective(), status))
                 }
-                SolveOutcome::Interrupted(interrupted) => {
-                    return Err(OptimiserError::Interrupted(format!(
-                        "{:?}",
-                        interrupted.termination_reason()
-                    )));
-                }
+                SolveOutcome::Interrupted(interrupted) => Err(OptimiserError::Interrupted(
+                    format!("{:?}", interrupted.termination_reason()),
+                )),
             }
+        };
+
+        let comp_results: Vec<(Vec<usize>, f64, OptimiserStatus)> = if milp_components.len() >= 2 {
+            milp_components
+                .par_iter()
+                .map(|&(tracks_in_comp, hyp_indices)| solve_component(tracks_in_comp, hyp_indices))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            milp_components
+                .iter()
+                .map(|&(tracks_in_comp, hyp_indices)| solve_component(tracks_in_comp, hyp_indices))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        for (mut selected, obj, status) in comp_results {
+            if status == OptimiserStatus::Feasible {
+                overall_status = OptimiserStatus::Feasible;
+            }
+            total_objective += obj;
+            all_selected.append(&mut selected);
         }
 
         all_selected.sort_unstable();

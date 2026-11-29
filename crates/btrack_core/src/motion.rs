@@ -192,6 +192,58 @@ impl MotionModel {
         }
     }
 
+    /// Advances the filter state and covariance by `n_steps` prediction-only steps
+    /// (`x_hat <- A x_hat`, `P <- A P A^T + Q`) without a measurement update.
+    /// Useful when bridging unobserved frame gaps during tracklet merging.
+    pub fn propagate_time(&mut self, n_steps: usize) {
+        if n_steps == 0 {
+            return;
+        }
+        match &mut self.storage {
+            KalmanStorage::Fixed6x3 { a, p, q, x_hat, .. } => {
+                let a_t = a.transpose();
+                for _ in 0..n_steps {
+                    *x_hat = *a * *x_hat;
+                    *p = *a * *p * a_t + *q;
+                }
+            }
+            KalmanStorage::Dynamic { a, p, q, x_hat, .. } => {
+                let a_t = a.transpose();
+                for _ in 0..n_steps {
+                    *x_hat = &*a * &*x_hat;
+                    *p = &*a * &*p * &a_t + &*q;
+                }
+            }
+        }
+    }
+
+    /// Read-only extrapolation of the predicted 3D measurement position `n_steps` frames ahead
+    /// (`H * A^n_steps * x_hat`).
+    pub fn predict_position_after(&self, n_steps: usize) -> Vector3<f64> {
+        match &self.storage {
+            KalmanStorage::Fixed6x3 { a, h, x_hat, .. } => {
+                let mut x = *x_hat;
+                for _ in 0..n_steps {
+                    x = *a * x;
+                }
+                let z = *h * x;
+                Vector3::new(z[0], z[1], z[2])
+            }
+            KalmanStorage::Dynamic { a, h, x_hat, .. } => {
+                let mut x = x_hat.clone();
+                for _ in 0..n_steps {
+                    x = a * &x;
+                }
+                let z = h * &x;
+                Vector3::new(
+                    z.get(0).copied().unwrap_or(0.0),
+                    z.get(1).copied().unwrap_or(0.0),
+                    z.get(2).copied().unwrap_or(0.0),
+                )
+            }
+        }
+    }
+
     /// Runs a Kalman filter update with a new observation (or dummy observation),
     /// using the numerically stable Joseph form for the covariance update.
     pub fn update(&mut self, obj: &TrackObject) {

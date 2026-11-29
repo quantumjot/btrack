@@ -836,6 +836,7 @@ impl PyBayesianTracker {
         stop_frame: Option<usize>,
     ) -> usize {
         let mut hp = HypothesisParams::default();
+        hp.feature_concentration = self.inner.config.feature_concentration;
 
         if let Some(p) = params {
             if let Ok(dict) = p.downcast::<pyo3::types::PyDict>() {

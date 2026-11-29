@@ -27,7 +27,7 @@ use crate::types::TrackObject;
 #[cfg(feature = "python")]
 use crate::hypothesis::{Hypothesis, HypothesisEngine, HypothesisParams};
 #[cfg(feature = "python")]
-use crate::optimiser::TrackOptimiser;
+use crate::optimiser::{OptimiserError, OptimiserOptions, TrackOptimiser};
 
 #[cfg(feature = "python")]
 /// Performs a numerically safe binary Bayesian update using the Law of Total Probability:
@@ -153,18 +153,87 @@ fn extract_hypothesis(h: &Bound<'_, pyo3::PyAny>) -> PyResult<Hypothesis> {
     })
 }
 
+#[cfg(feature = "python")]
+fn extract_optimiser_options(
+    options: Option<&Bound<'_, pyo3::PyAny>>,
+) -> PyResult<OptimiserOptions> {
+    let mut opts = OptimiserOptions::default();
+    if let Some(opt_obj) = options {
+        if let Ok(dict) = opt_obj.downcast::<pyo3::types::PyDict>() {
+            // GLPK-compatible `tm_lim` in milliseconds
+            if let Ok(Some(v)) = dict.get_item("tm_lim") {
+                if let Ok(ms) = v.extract::<f64>() {
+                    if ms.is_finite() && ms > 0.0 {
+                        opts.time_limit = Some(std::time::Duration::from_secs_f64(ms / 1000.0));
+                    }
+                }
+            }
+            // Native `time_limit` in seconds (overrides `tm_lim` if both present)
+            if let Ok(Some(v)) = dict.get_item("time_limit") {
+                if let Ok(secs) = v.extract::<f64>() {
+                    if secs.is_finite() && secs > 0.0 {
+                        opts.time_limit = Some(std::time::Duration::from_secs_f64(secs));
+                    }
+                }
+            }
+            if let Ok(Some(v)) = dict.get_item("node_limit") {
+                if let Ok(nodes) = v.extract::<u64>() {
+                    opts.node_limit = Some(nodes);
+                }
+            }
+            if let Ok(Some(v)) = dict.get_item("mip_gap") {
+                if let Ok(gap) = v.extract::<f64>() {
+                    if gap.is_finite() && gap >= 0.0 {
+                        opts.mip_gap = gap;
+                    } else {
+                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                            "mip_gap must be finite and non-negative, got {gap}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(opts)
+}
+
+#[cfg(feature = "python")]
+fn optimiser_error_to_py(err: OptimiserError) -> PyErr {
+    match err {
+        OptimiserError::UnknownHypothesisType(_)
+        | OptimiserError::InvalidTrackId { .. }
+        | OptimiserError::NonFiniteProbability { .. } => {
+            pyo3::exceptions::PyValueError::new_err(err.to_string())
+        }
+        OptimiserError::Infeasible(_)
+        | OptimiserError::Unbounded
+        | OptimiserError::Interrupted(_)
+        | OptimiserError::SolverError(_) => {
+            pyo3::exceptions::PyRuntimeError::new_err(err.to_string())
+        }
+    }
+}
+
 /// Standalone ILP optimization function for hypotheses.
 #[cfg(feature = "python")]
 #[pyfunction]
-fn optimise_hypotheses(hyps: &Bound<'_, pyo3::PyAny>) -> PyResult<Vec<usize>> {
+#[pyo3(signature = (hyps, options=None))]
+fn optimise_hypotheses(
+    hyps: &Bound<'_, pyo3::PyAny>,
+    options: Option<&Bound<'_, pyo3::PyAny>>,
+) -> PyResult<Vec<usize>> {
     let mut rust_hyps = Vec::new();
     for item in hyps.iter()? {
         let item = item?;
         rust_hyps.push(extract_hypothesis(&item)?);
     }
 
+    let opts = extract_optimiser_options(options)?;
     let opt = TrackOptimiser::new(&rust_hyps);
-    Ok(opt.optimise())
+    let result = opt
+        .optimise_with_options(&opts)
+        .map_err(optimiser_error_to_py)?;
+    Ok(result.selected)
 }
 
 /// Python-compatible Hypothesis structure.
@@ -301,7 +370,7 @@ pub struct PyBayesianTracker {
 #[pymethods]
 impl PyBayesianTracker {
     #[new]
-    #[pyo3(signature = (measurements=3, states=6, a=None, h=None, p=None, q=None, r=None, dt=1.0, accuracy=2.0, max_lost=5, prob_not_assign=0.01))]
+    #[pyo3(signature = (measurements=3, states=6, a=None, h=None, p=None, q=None, r=None, dt=1.0, accuracy=2.0, max_lost=5, prob_not_assign=0.01, verbose=false))]
     fn new(
         measurements: usize,
         states: usize,
@@ -314,7 +383,9 @@ impl PyBayesianTracker {
         accuracy: f64,
         max_lost: usize,
         prob_not_assign: f64,
+        verbose: bool,
     ) -> PyResult<Self> {
+        let _ = verbose;
         let a_mat = match a {
             Some(v) => DMatrix::from_row_slice(states, states, &v),
             None => DMatrix::identity(states, states),
@@ -562,106 +633,177 @@ impl PyBayesianTracker {
         }
     }
 
-    fn get_id(&self, trk_idx: usize) -> usize {
-        self.inner.manager.tracks[trk_idx].id
+    fn get_id(&self, trk_idx: usize) -> PyResult<usize> {
+        self.inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .map(|t| t.id)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))
     }
 
     #[pyo3(name = "get_ID")]
-    fn get_id_alias(&self, trk_idx: usize) -> usize {
+    fn get_id_alias(&self, trk_idx: usize) -> PyResult<usize> {
         self.get_id(trk_idx)
     }
 
-    fn get_parent(&self, trk_idx: usize) -> usize {
-        self.inner.manager.tracks[trk_idx].parent
+    fn get_parent(&self, trk_idx: usize) -> PyResult<usize> {
+        self.inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .map(|t| t.parent)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))
     }
 
-    fn get_root(&self, trk_idx: usize) -> usize {
-        self.inner.manager.tracks[trk_idx].root
+    fn get_root(&self, trk_idx: usize) -> PyResult<usize> {
+        self.inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .map(|t| t.root)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))
     }
 
-    fn get_children(&self, trk_idx: usize) -> (usize, usize) {
-        let trk = &self.inner.manager.tracks[trk_idx];
-        (trk.child_one, trk.child_two)
+    fn get_children(&self, trk_idx: usize) -> PyResult<(usize, usize)> {
+        self.inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .map(|t| (t.child_one, t.child_two))
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))
     }
 
-    fn get_generation(&self, trk_idx: usize) -> usize {
-        self.inner.manager.tracks[trk_idx].generation
+    fn get_generation(&self, trk_idx: usize) -> PyResult<usize> {
+        self.inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .map(|t| t.generation)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))
     }
 
-    fn get_fate(&self, trk_idx: usize) -> u32 {
-        self.inner.manager.tracks[trk_idx].fate as u32
+    fn get_fate(&self, trk_idx: usize) -> PyResult<u32> {
+        self.inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .map(|t| t.fate as u32)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))
     }
 
-    fn get_refs(&self, trk_idx: usize) -> Vec<i64> {
-        self.inner.manager.tracks[trk_idx]
-            .track
-            .iter()
-            .map(|o| o.id)
-            .collect()
+    fn get_refs(&self, trk_idx: usize) -> PyResult<Vec<i64>> {
+        self.inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .map(|t| t.track.iter().map(|o| o.id).collect())
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))
     }
 
-    fn get_positions<'py>(&self, py: Python<'py>, trk_idx: usize) -> Bound<'py, PyArray2<f64>> {
-        let trk = &self.inner.manager.tracks[trk_idx];
-        let n = trk.length();
-        let mut data = Vec::with_capacity(n * 3);
-        for obj in &trk.track {
-            data.push(obj.x);
-            data.push(obj.y);
-            data.push(obj.z);
-        }
-        PyArray2::from_vec2_bound(
-            py,
-            &data.chunks(3).map(|c| c.to_vec()).collect::<Vec<_>>(),
-        ).unwrap()
+    fn get_positions<'py>(&self, py: Python<'py>, trk_idx: usize) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let trk = self
+            .inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))?;
+        let rows: Vec<Vec<f64>> = trk.track.iter().map(|obj| vec![obj.x, obj.y, obj.z]).collect();
+        PyArray2::from_vec2_bound(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
-    fn get_kalman_mu<'py>(&self, py: Python<'py>, trk_idx: usize) -> Bound<'py, PyArray2<f64>> {
-        let trk = &self.inner.manager.tracks[trk_idx];
-        let mut rows = Vec::new();
+    fn get_kalman_mu<'py>(&self, py: Python<'py>, trk_idx: usize) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let trk = self
+            .inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))?;
+        let dims = trk.motion_model.measurements.min(3);
+        let mut rows = Vec::with_capacity(trk.length());
         for i in 0..trk.length() {
             let t = trk.track[i].t as f64;
             let mu = &trk.kalman[i].mu;
-            rows.push(vec![t, mu[0], mu[1], mu[2]]);
+            let mut row = Vec::with_capacity(1 + dims);
+            row.push(t);
+            for d in 0..dims {
+                row.push(mu.get(d).copied().unwrap_or(0.0));
+            }
+            rows.push(row);
         }
-        PyArray2::from_vec2_bound(py, &rows).unwrap()
+        PyArray2::from_vec2_bound(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
-    fn get_kalman_covar<'py>(&self, py: Python<'py>, trk_idx: usize) -> Bound<'py, PyArray2<f64>> {
-        let trk = &self.inner.manager.tracks[trk_idx];
-        let mut rows = Vec::new();
+    fn get_kalman_covar<'py>(&self, py: Python<'py>, trk_idx: usize) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let trk = self
+            .inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))?;
+        let dims = trk.motion_model.measurements.min(3);
+        let mut rows = Vec::with_capacity(trk.length());
         for i in 0..trk.length() {
             let t = trk.track[i].t as f64;
             let c = &trk.kalman[i].covar;
-            rows.push(vec![
-                t,
-                c[(0, 0)], c[(0, 1)], c[(0, 2)],
-                c[(1, 0)], c[(1, 1)], c[(1, 2)],
-                c[(2, 0)], c[(2, 1)], c[(2, 2)],
-            ]);
+            let mut row = Vec::with_capacity(1 + dims * dims);
+            row.push(t);
+            for r in 0..dims {
+                for col in 0..dims {
+                    let val = if r < c.nrows() && col < c.ncols() {
+                        c[(r, col)]
+                    } else {
+                        0.0
+                    };
+                    row.push(val);
+                }
+            }
+            rows.push(row);
         }
-        PyArray2::from_vec2_bound(py, &rows).unwrap()
+        PyArray2::from_vec2_bound(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
-    fn get_kalman_pred<'py>(&self, py: Python<'py>, trk_idx: usize) -> Bound<'py, PyArray2<f64>> {
-        let trk = &self.inner.manager.tracks[trk_idx];
-        let mut rows = Vec::new();
+    fn get_kalman_pred<'py>(&self, py: Python<'py>, trk_idx: usize) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let trk = self
+            .inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))?;
+        let dims = trk.motion_model.measurements.min(3);
+        let mut rows = Vec::with_capacity(trk.length());
         for i in 0..trk.length() {
             let t = trk.track[i].t as f64;
             let mu = &trk.prediction[i].mu;
-            rows.push(vec![t, mu[0], mu[1], mu[2]]);
+            let mut row = Vec::with_capacity(1 + dims);
+            row.push(t);
+            for d in 0..dims {
+                row.push(mu.get(d).copied().unwrap_or(0.0));
+            }
+            rows.push(row);
         }
-        PyArray2::from_vec2_bound(py, &rows).unwrap()
+        PyArray2::from_vec2_bound(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
-    fn get_label<'py>(&self, py: Python<'py>, trk_idx: usize) -> Bound<'py, PyArray2<u32>> {
-        let trk = &self.inner.manager.tracks[trk_idx];
-        let mut rows = Vec::new();
+    fn get_label<'py>(&self, py: Python<'py>, trk_idx: usize) -> PyResult<Bound<'py, PyArray2<u32>>> {
+        let trk = self
+            .inner
+            .manager
+            .tracks
+            .get(trk_idx)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))?;
+        let mut rows = Vec::with_capacity(trk.length());
         for i in 0..trk.length() {
             let t = trk.track[i].t as u32;
             let lbl = trk.track[i].label;
             rows.push(vec![t, lbl]);
         }
-        PyArray2::from_vec2_bound(py, &rows).unwrap()
+        PyArray2::from_vec2_bound(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
     fn get_dummy(&self, dummy_id: i64) -> Option<(i64, f64, f64, f64, usize, u32, bool)> {
@@ -732,7 +874,7 @@ impl PyBayesianTracker {
         let f1 = stop_frame.unwrap_or(usize::MAX);
 
         let mut engine = HypothesisEngine::new(hp, &self.inner.volume, (f0, f1));
-        let hyps = engine.create(&self.inner.manager);
+        let hyps = engine.create(&mut self.inner.manager);
         let count = hyps.len();
         self.stored_hypotheses = hyps;
         count
@@ -767,9 +909,14 @@ impl PyBayesianTracker {
         })
     }
 
-    fn optimise(&self) -> Vec<usize> {
+    #[pyo3(signature = (options=None))]
+    fn optimise(&self, options: Option<&Bound<'_, pyo3::PyAny>>) -> PyResult<Vec<usize>> {
+        let opts = extract_optimiser_options(options)?;
         let opt = TrackOptimiser::new(&self.stored_hypotheses);
-        opt.optimise()
+        let result = opt
+            .optimise_with_options(&opts)
+            .map_err(optimiser_error_to_py)?;
+        Ok(result.selected)
     }
 
     fn merge(&mut self, selected_indices: Vec<usize>) {

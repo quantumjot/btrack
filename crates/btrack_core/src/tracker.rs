@@ -1,6 +1,7 @@
 //! Bayesian multi-object tracking engine.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 use nalgebra::DMatrix;
 
 use crate::hyperbin::ObjectBin;
@@ -196,6 +197,7 @@ impl BayesianTracker {
             self.initialise()?;
         }
 
+        let step_start = Instant::now();
         let mut step = 0;
         let last_frame = *self.frames.last().unwrap_or(&0);
 
@@ -227,11 +229,13 @@ impl BayesianTracker {
             // Compute belief matrix: rows = (n_obs + 1), cols = n_active
             let mut belief = DMatrix::zeros(n_obs + 1, n_active);
 
+            let t_belief = Instant::now();
             if self.config.update_mode == 1 {
                 self.cost_approximate(&mut belief, &new_objects);
             } else {
                 self.cost_exact(&mut belief, &new_objects);
             }
+            self.statistics.t_update_belief = t_belief.elapsed().as_secs_f32() * 1000.0;
 
             // Store candidate graph edges if enabled
             if self.manager.store_candidate_graph {
@@ -245,7 +249,9 @@ impl BayesianTracker {
             }
 
             // Link tracks with observations based on posterior belief
+            let t_link = Instant::now();
             self.link(&belief, &new_objects);
+            self.statistics.t_update_link = t_link.elapsed().as_secs_f32() * 1000.0;
 
             step += 1;
             self.current_frame += 1;
@@ -256,6 +262,7 @@ impl BayesianTracker {
             self.manager.finalise();
         }
 
+        self.statistics.t_total_time += step_start.elapsed().as_secs_f32() * 1000.0;
         self.statistics.n_tracks = self.manager.num_tracks();
         self.statistics.n_active = self.active_indices.len();
         Ok(self.statistics.clone())
@@ -348,7 +355,13 @@ impl BayesianTracker {
                         obj_norms[row],
                         self.config.feature_concentration,
                     );
-                    ratio *= ratio_visual;
+                    if self.config.use_motion_features {
+                        ratio *= ratio_visual;
+                    } else {
+                        // Compare visual likelihood against non-assignment clutter baseline
+                        // when motion features are disabled so matching observations can exceed Lambda_lost = 1.0.
+                        ratio *= ratio_visual / p_not_assign_spatial;
+                    }
                 }
 
                 lambda[row] = ratio;
@@ -468,7 +481,11 @@ impl BayesianTracker {
                         obj_norms[idx],
                         self.config.feature_concentration,
                     );
-                    ratio *= ratio_visual;
+                    if self.config.use_motion_features {
+                        ratio *= ratio_visual;
+                    } else {
+                        ratio *= ratio_visual / p_not_assign_spatial;
+                    }
                 }
 
                 belief[(idx, col)] = ratio;
@@ -512,6 +529,7 @@ impl BayesianTracker {
                 self.manager.tracks[trk_idx].append_dummy(self.config.use_motion_features);
                 unassigned_tracks.remove(&trk_idx);
                 self.statistics.n_lost += 1;
+                self.statistics.p_lost = max_prob as f32;
             }
         }
 
@@ -531,6 +549,10 @@ impl BayesianTracker {
                     self.manager.push_track(new_trk);
                 }
                 Some(candidates) => {
+                    if candidates.len() > 1 {
+                        self.statistics.n_conflicts += 1;
+                    }
+
                     // Resolve conflict if multiple tracks linked to this object
                     let mut best_trk_idx = None;
                     let mut best_prob = -1.0;
@@ -549,6 +571,7 @@ impl BayesianTracker {
                         if dist <= self.config.max_search_radius {
                             self.manager.tracks[trk_idx].append(obj.clone(), self.config.use_motion_features);
                             unassigned_tracks.remove(&trk_idx);
+                            self.statistics.p_link = best_prob as f32;
                         }
                     } else {
                         // All candidates were already assigned elsewhere -> start new tracklet
@@ -721,5 +744,26 @@ mod tests {
 
         let total = belief[(0, 0)] + belief[(1, 0)] + belief[(2, 0)];
         assert!((total - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_visual_only_tracking_links_matching_features() {
+        let mm = test_motion_model();
+        let mut cfg = TrackerConfig::default();
+        cfg.use_motion_features = false;
+        cfg.use_visual_features = true;
+        cfg.feature_concentration = 5.0;
+        let mut tracker = BayesianTracker::new(mm, cfg);
+
+        let mut obj0 = TrackObject::new(1, 10.0, 10.0, 0.0, 0);
+        obj0.features = nalgebra::DVector::from_vec(vec![1.0, 0.0]);
+        let mut obj1 = TrackObject::new(2, 12.0, 10.0, 0.0, 1);
+        obj1.features = nalgebra::DVector::from_vec(vec![1.0, 0.0]);
+
+        tracker.append(vec![obj0, obj1]);
+        let info = tracker.track_all().expect("Visual-only tracking should succeed");
+
+        assert_eq!(info.n_tracks, 1);
+        assert_eq!(tracker.manager.tracks[0].length(), 2);
     }
 }

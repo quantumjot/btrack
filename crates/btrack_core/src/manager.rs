@@ -187,16 +187,32 @@ impl TrackManager {
         }
 
         let mut links: HashMap<usize, usize> = HashMap::new();
+        let mut link_targets: HashSet<usize> = HashSet::new();
         let mut branches: Vec<(usize, usize, usize)> = Vec::new();
 
+        let is_init_fate = |h: HypothesisType| {
+            matches!(
+                h,
+                HypothesisType::Init
+                    | HypothesisType::InitBorder
+                    | HypothesisType::InitFront
+                    | HypothesisType::InitLazy
+            )
+        };
+
+        // Assign fates in an order-independent way: Init* hypotheses only set fate if no
+        // terminal/branch/link/FP fate has been assigned yet.
         for h in selected_hypotheses {
             if let Some(trk) = self.get_track_by_id_mut(h.id) {
-                trk.fate = h.hypothesis_type;
+                if !is_init_fate(h.hypothesis_type) || trk.fate == HypothesisType::Undefined {
+                    trk.fate = h.hypothesis_type;
+                }
             }
 
             match h.hypothesis_type {
                 HypothesisType::Link => {
                     links.insert(h.id, h.link_id);
+                    link_targets.insert(h.link_id);
                 }
                 HypothesisType::Branch => {
                     branches.push((h.id, h.child_one_id, h.child_two_id));
@@ -220,12 +236,23 @@ impl TrackManager {
             }
         }
 
-        // Process linkages
+        // Process linkages starting from chain heads (tracks that are link sources but not targets),
+        // then fall back to any remaining unvisited sources (e.g. if a malformed cycle exists).
         let mut used = HashSet::new();
         let track_ids: Vec<usize> = self.tracks.iter().map(|t| t.id).collect();
+        let mut ordered_starts: Vec<usize> = track_ids
+            .iter()
+            .copied()
+            .filter(|id| links.contains_key(id) && !link_targets.contains(id))
+            .collect();
+        for &id in &track_ids {
+            if links.contains_key(&id) && link_targets.contains(&id) {
+                ordered_starts.push(id);
+            }
+        }
 
-        for parent_id in track_ids {
-            if !links.contains_key(&parent_id) || used.contains(&parent_id) {
+        for parent_id in ordered_starts {
+            if used.contains(&parent_id) {
                 continue;
             }
 
@@ -233,7 +260,10 @@ impl TrackManager {
             let mut curr = parent_id;
 
             while let Some(&next_id) = links.get(&curr) {
-                used.insert(next_id);
+                if !used.insert(next_id) {
+                    // Cycle guard: stop if we encounter an already-visited track ID
+                    break;
+                }
 
                 let (next_objects, next_kalman, next_pred, next_fate, next_c1, next_c2) = {
                     if let Some(next_trk) = self.get_track_by_id_mut(next_id) {

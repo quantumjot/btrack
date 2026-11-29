@@ -1,10 +1,88 @@
 //! Mixed-Integer Linear Programming (MILP) track association optimizer.
 
-use std::collections::HashSet;
-use minilp::{ComparisonOp, OptimizationDirection, Problem};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use microlp::{
+    ComparisonOp, Error as MicroLpError, OptimizationDirection, Problem, SolutionStatus,
+    SolveOptions, SolveOutcome,
+};
+use thiserror::Error;
 
 use crate::hypothesis::Hypothesis;
 use crate::types::HypothesisType;
+
+/// Configuration options for the MILP solver.
+#[derive(Debug, Clone)]
+pub struct OptimiserOptions {
+    /// Optional wall-clock time limit for solving the MILP.
+    pub time_limit: Option<Duration>,
+    /// Optional branch-and-bound node limit.
+    pub node_limit: Option<u64>,
+    /// Relative MIP optimality gap (0.0 requires proven optimality within numerical tolerances).
+    pub mip_gap: f64,
+}
+
+impl Default for OptimiserOptions {
+    fn default() -> Self {
+        Self {
+            time_limit: None,
+            node_limit: None,
+            mip_gap: 0.0,
+        }
+    }
+}
+
+/// Solution status returned by the MILP optimizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptimiserStatus {
+    /// Proven optimal within numerical tolerances.
+    Optimal,
+    /// Feasible integer solution found (e.g., stopped early by time limit, node limit, or MIP gap).
+    Feasible,
+}
+
+/// Result of a successful MILP optimization.
+#[derive(Debug, Clone)]
+pub struct OptimiserResult {
+    /// Indices into the input hypothesis slice that were selected (`x_k == 1`).
+    pub selected: Vec<usize>,
+    /// Optimality status of the returned solution.
+    pub status: OptimiserStatus,
+    /// Total objective value (sum of selected hypothesis log-likelihoods).
+    pub objective: f64,
+}
+
+/// Errors that can occur during ILP formulation or solving.
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum OptimiserError {
+    #[error("Unknown or unsupported hypothesis type: {0:?}")]
+    UnknownHypothesisType(HypothesisType),
+
+    #[error("Invalid track ID 0 in hypothesis {hypothesis_index} ({field})")]
+    InvalidTrackId {
+        hypothesis_index: usize,
+        field: &'static str,
+    },
+
+    #[error("Non-finite probability ({probability}) in hypothesis {hypothesis_index}")]
+    NonFiniteProbability {
+        hypothesis_index: usize,
+        probability: f64,
+    },
+
+    #[error("Optimization problem is infeasible: {0}")]
+    Infeasible(String),
+
+    #[error("Optimization problem is unbounded")]
+    Unbounded,
+
+    #[error("Optimization interrupted before finding a feasible solution ({0})")]
+    Interrupted(String),
+
+    #[error("Solver error: {0}")]
+    SolverError(String),
+}
 
 /// TrackOptimiser solves the global data association problem using binary integer linear programming.
 pub struct TrackOptimiser<'a> {
@@ -16,198 +94,211 @@ impl<'a> TrackOptimiser<'a> {
         Self { hypotheses }
     }
 
-    /// Solves the global association problem and returns the indices of selected hypotheses.
+    /// Solves the global association problem with default options, returning selected hypothesis indices.
+    ///
+    /// Returns an empty `Vec` if the hypothesis list is empty or optimization fails.
+    /// Prefer [`TrackOptimiser::optimise_with_options`] when you need status and error diagnostics.
     pub fn optimise(&self) -> Vec<usize> {
+        match self.optimise_with_options(&OptimiserOptions::default()) {
+            Ok(res) => res.selected,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Solves the global association problem with explicit solver options and full error/status reporting.
+    pub fn optimise_with_options(
+        &self,
+        options: &OptimiserOptions,
+    ) -> Result<OptimiserResult, OptimiserError> {
         if self.hypotheses.is_empty() {
-            return Vec::new();
+            return Ok(OptimiserResult {
+                selected: Vec::new(),
+                status: OptimiserStatus::Optimal,
+                objective: 0.0,
+            });
         }
 
-        let n_hypotheses = self.hypotheses.len();
-        let max_id = self.hypotheses.iter().map(|h| h.id).max().unwrap_or(0);
-        if max_id == 0 {
-            return Vec::new();
-        }
-        let n_tracks = max_id;
-
-        // Build constraint rows: row_constraints[r] = Vec<(hypothesis_idx, 1.0)>
-        // r in 0..n_tracks: Outflow constraints (termination/link/branch)
-        // r in n_tracks..2*n_tracks: Inflow constraints (initialization/link/branch-children)
-        let mut row_constraints: Vec<Vec<usize>> = vec![Vec::new(); 2 * n_tracks];
+        // 1. Validate all hypotheses and collect every referenced track ID into a deterministic dense index.
+        // Using a dense map handles non-contiguous track IDs cleanly and guarantees that IDs appearing
+        // only in link_id / child_*_id / parent_*_id are never silently dropped.
+        let mut track_id_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut register_track = |track_id: usize, hyp_idx: usize, field: &'static str| -> Result<(), OptimiserError> {
+            if track_id == 0 {
+                return Err(OptimiserError::InvalidTrackId {
+                    hypothesis_index: hyp_idx,
+                    field,
+                });
+            }
+            track_id_to_idx.entry(track_id).or_insert(0);
+            Ok(())
+        };
 
         for (k, h) in self.hypotheses.iter().enumerate() {
-            let trk = h.id.saturating_sub(1);
-            if trk >= n_tracks {
-                continue;
+            if !h.probability.is_finite() {
+                return Err(OptimiserError::NonFiniteProbability {
+                    hypothesis_index: k,
+                    probability: h.probability,
+                });
             }
 
             match h.hypothesis_type {
+                HypothesisType::FalsePositive
+                | HypothesisType::Init
+                | HypothesisType::InitBorder
+                | HypothesisType::InitFront
+                | HypothesisType::InitLazy
+                | HypothesisType::Term
+                | HypothesisType::TermBorder
+                | HypothesisType::TermBack
+                | HypothesisType::TermLazy
+                | HypothesisType::Apop => {
+                    register_track(h.id, k, "id")?;
+                }
+                HypothesisType::Link => {
+                    register_track(h.id, k, "id")?;
+                    register_track(h.link_id, k, "link_id")?;
+                }
+                HypothesisType::Branch => {
+                    register_track(h.id, k, "id")?;
+                    register_track(h.child_one_id, k, "child_one_id")?;
+                    register_track(h.child_two_id, k, "child_two_id")?;
+                }
+                HypothesisType::Merge => {
+                    register_track(h.id, k, "id")?;
+                    register_track(h.parent_one_id, k, "parent_one_id")?;
+                    register_track(h.parent_two_id, k, "parent_two_id")?;
+                }
+                other => {
+                    return Err(OptimiserError::UnknownHypothesisType(other));
+                }
+            }
+        }
+
+        let n_tracks = track_id_to_idx.len();
+        let mut idx_to_track_id = Vec::with_capacity(n_tracks);
+        for (dense_idx, (&track_id, slot)) in track_id_to_idx.iter_mut().enumerate() {
+            *slot = dense_idx;
+            idx_to_track_id.push(track_id);
+        }
+
+        // 2. Build constraint rows:
+        //    row in 0..n_tracks:          Outflow constraint for track (sum == 1)
+        //    row in n_tracks..2*n_tracks: Inflow constraint for track  (sum == 1)
+        // Use BTreeMap<usize, f64> per row to aggregate any duplicate variable entries
+        // (e.g., if a malformed Branch has child_one_id == child_two_id).
+        let mut row_constraints: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); 2 * n_tracks];
+
+        for (k, h) in self.hypotheses.iter().enumerate() {
+            let trk = track_id_to_idx[&h.id];
+
+            match h.hypothesis_type {
                 HypothesisType::FalsePositive => {
-                    row_constraints[trk].push(k);
-                    row_constraints[n_tracks + trk].push(k);
+                    *row_constraints[trk].entry(k).or_insert(0.0) += 1.0;
+                    *row_constraints[n_tracks + trk].entry(k).or_insert(0.0) += 1.0;
                 }
                 HypothesisType::Init
                 | HypothesisType::InitBorder
                 | HypothesisType::InitFront
                 | HypothesisType::InitLazy => {
-                    row_constraints[n_tracks + trk].push(k);
+                    *row_constraints[n_tracks + trk].entry(k).or_insert(0.0) += 1.0;
                 }
                 HypothesisType::Term
                 | HypothesisType::TermBorder
                 | HypothesisType::TermBack
                 | HypothesisType::TermLazy
                 | HypothesisType::Apop => {
-                    row_constraints[trk].push(k);
+                    *row_constraints[trk].entry(k).or_insert(0.0) += 1.0;
                 }
                 HypothesisType::Link => {
-                    let trk_j = h.link_id.saturating_sub(1);
-                    row_constraints[trk].push(k);
-                    if trk_j < n_tracks {
-                        row_constraints[n_tracks + trk_j].push(k);
-                    }
+                    let trk_j = track_id_to_idx[&h.link_id];
+                    *row_constraints[trk].entry(k).or_insert(0.0) += 1.0;
+                    *row_constraints[n_tracks + trk_j].entry(k).or_insert(0.0) += 1.0;
                 }
                 HypothesisType::Branch => {
-                    let c1 = h.child_one_id.saturating_sub(1);
-                    let c2 = h.child_two_id.saturating_sub(1);
-                    row_constraints[trk].push(k);
-                    if c1 < n_tracks {
-                        row_constraints[n_tracks + c1].push(k);
-                    }
-                    if c2 < n_tracks {
-                        row_constraints[n_tracks + c2].push(k);
-                    }
+                    let c1 = track_id_to_idx[&h.child_one_id];
+                    let c2 = track_id_to_idx[&h.child_two_id];
+                    *row_constraints[trk].entry(k).or_insert(0.0) += 1.0;
+                    *row_constraints[n_tracks + c1].entry(k).or_insert(0.0) += 1.0;
+                    *row_constraints[n_tracks + c2].entry(k).or_insert(0.0) += 1.0;
                 }
                 HypothesisType::Merge => {
-                    let p1 = h.parent_one_id.saturating_sub(1);
-                    let p2 = h.parent_two_id.saturating_sub(1);
-                    row_constraints[n_tracks + trk].push(k);
-                    if p1 < n_tracks {
-                        row_constraints[p1].push(k);
-                    }
-                    if p2 < n_tracks {
-                        row_constraints[p2].push(k);
-                    }
+                    let p1 = track_id_to_idx[&h.parent_one_id];
+                    let p2 = track_id_to_idx[&h.parent_two_id];
+                    *row_constraints[n_tracks + trk].entry(k).or_insert(0.0) += 1.0;
+                    *row_constraints[p1].entry(k).or_insert(0.0) += 1.0;
+                    *row_constraints[p2].entry(k).or_insert(0.0) += 1.0;
                 }
-                _ => {}
+                _ => unreachable!("validated above"),
             }
         }
 
-        // Branch and bound search for binary optimal solution
-        self.branch_and_bound(n_tracks, n_hypotheses, &row_constraints)
-    }
+        // 3. Verify flow conservation: every referenced track must have at least one
+        //    inflow hypothesis and at least one outflow hypothesis.
+        for trk_idx in 0..n_tracks {
+            if row_constraints[trk_idx].is_empty() {
+                return Err(OptimiserError::Infeasible(format!(
+                    "Track {} has no outflow hypotheses",
+                    idx_to_track_id[trk_idx]
+                )));
+            }
+            if row_constraints[n_tracks + trk_idx].is_empty() {
+                return Err(OptimiserError::Infeasible(format!(
+                    "Track {} has no inflow hypotheses",
+                    idx_to_track_id[trk_idx]
+                )));
+            }
+        }
 
-    fn solve_lp_subproblem(
-        &self,
-        n_tracks: usize,
-        n_hypotheses: usize,
-        row_constraints: &[Vec<usize>],
-        fixed_zero: &HashSet<usize>,
-        fixed_one: &HashSet<usize>,
-    ) -> Option<(f64, Vec<f64>)> {
+        // 4. Formulate and solve the binary MILP using microlp.
         let mut problem = Problem::new(OptimizationDirection::Maximize);
-        let mut vars = Vec::with_capacity(n_hypotheses);
+        let mut vars = Vec::with_capacity(self.hypotheses.len());
 
-        for k in 0..n_hypotheses {
-            let bounds = if fixed_zero.contains(&k) {
-                (0.0, 0.0)
-            } else if fixed_one.contains(&k) {
-                (1.0, 1.0)
-            } else {
-                (0.0, 1.0)
-            };
-
-            let v = problem.add_var(self.hypotheses[k].probability, bounds);
-            vars.push(v);
+        for h in self.hypotheses {
+            vars.push(problem.add_binary_var(h.probability));
         }
 
-        for r in 0..(2 * n_tracks) {
-            let hyp_indices = &row_constraints[r];
-            if hyp_indices.is_empty() {
-                continue;
-            }
-
-            let terms: Vec<(minilp::Variable, f64)> =
-                hyp_indices.iter().map(|&idx| (vars[idx], 1.0)).collect();
-
+        for row in &row_constraints {
+            let terms: Vec<(microlp::Variable, f64)> =
+                row.iter().map(|(&idx, &coeff)| (vars[idx], coeff)).collect();
             problem.add_constraint(&terms, ComparisonOp::Eq, 1.0);
         }
 
-        match problem.solve() {
-            Ok(solution) => {
-                let obj = solution.objective();
-                let values: Vec<f64> = vars.iter().map(|&v| solution[v]).collect();
-                Some((obj, values))
+        let mut solve_options = SolveOptions::default();
+        solve_options.time_limit = options.time_limit;
+        solve_options.node_limit = options.node_limit;
+        solve_options.mip_gap = options.mip_gap;
+
+        let outcome = problem.solve_with(solve_options).map_err(|e| match e {
+            MicroLpError::Infeasible => {
+                OptimiserError::Infeasible("No feasible integer assignment exists".to_string())
             }
-            Err(_) => None,
-        }
-    }
+            MicroLpError::Unbounded => OptimiserError::Unbounded,
+            other => OptimiserError::SolverError(other.to_string()),
+        })?;
 
-    fn branch_and_bound(
-        &self,
-        n_tracks: usize,
-        n_hypotheses: usize,
-        row_constraints: &[Vec<usize>],
-    ) -> Vec<usize> {
-        let mut stack = Vec::new();
-        stack.push((HashSet::new(), HashSet::new()));
-
-        let mut best_obj = f64::NEG_INFINITY;
-        let mut best_solution = Vec::new();
-
-        while let Some((fixed_zero, fixed_one)) = stack.pop() {
-            if let Some((obj, values)) = self.solve_lp_subproblem(
-                n_tracks,
-                n_hypotheses,
-                row_constraints,
-                &fixed_zero,
-                &fixed_one,
-            ) {
-                if obj <= best_obj {
-                    continue; // Prune branch: upper bound cannot exceed best known integer solution
-                }
-
-                // Check if all variables are integers
-                let mut most_fractional_idx = None;
-                let mut max_frac_dist = 0.0;
-
-                for (idx, &val) in values.iter().enumerate() {
-                    let dist_to_int = (val - val.round()).abs();
-                    if dist_to_int > 1e-4 {
-                        let frac_score = 0.5 - (val - 0.5).abs();
-                        if frac_score > max_frac_dist {
-                            max_frac_dist = frac_score;
-                            most_fractional_idx = Some(idx);
-                        }
-                    }
-                }
-
-                match most_fractional_idx {
-                    None => {
-                        // Integer solution found!
-                        if obj > best_obj {
-                            best_obj = obj;
-                            best_solution = values
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, &v)| v > 0.5)
-                                .map(|(i, _)| i)
-                                .collect();
-                        }
-                    }
-                    Some(frac_idx) => {
-                        // Branch on the most fractional variable
-                        let mut branch_zero_0 = fixed_zero.clone();
-                        branch_zero_0.insert(frac_idx);
-                        stack.push((branch_zero_0, fixed_one.clone()));
-
-                        let mut branch_one_1 = fixed_one.clone();
-                        branch_one_1.insert(frac_idx);
-                        stack.push((fixed_zero, branch_one_1));
-                    }
-                }
+        match outcome {
+            SolveOutcome::Solution(solution) => {
+                let status = match solution.status() {
+                    SolutionStatus::Optimal => OptimiserStatus::Optimal,
+                    SolutionStatus::Feasible => OptimiserStatus::Feasible,
+                };
+                let selected: Vec<usize> = vars
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &v)| solution.var_value(v).round() >= 1.0)
+                    .map(|(i, _)| i)
+                    .collect();
+                Ok(OptimiserResult {
+                    selected,
+                    status,
+                    objective: solution.objective(),
+                })
             }
+            SolveOutcome::Interrupted(interrupted) => Err(OptimiserError::Interrupted(format!(
+                "{:?}",
+                interrupted.termination_reason()
+            ))),
         }
-
-        best_solution
     }
 }
 
@@ -217,15 +308,6 @@ mod tests {
 
     #[test]
     fn test_optimiser_simple_link() {
-        // Track 1 and Track 2
-        // H0: T1 FP (prob -10.0)
-        // H1: T1 Init (prob -1.0)
-        // H2: T1 Term (prob -1.0)
-        // H3: T2 FP (prob -10.0)
-        // H4: T2 Init (prob -1.0)
-        // H5: T2 Term (prob -1.0)
-        // H6: T1 -> T2 Link (prob -0.1)
-
         let mut hypotheses = Vec::new();
         hypotheses.push(Hypothesis::new(HypothesisType::FalsePositive, 1, -10.0));
         hypotheses.push(Hypothesis::new(HypothesisType::Init, 1, -1.0));
@@ -240,18 +322,149 @@ mod tests {
         hypotheses.push(link);
 
         let opt = TrackOptimiser::new(&hypotheses);
-        let selected = opt.optimise();
+        let res = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .expect("Should find optimal solution");
 
-        // Optimal association:
-        // T1 Init (H1: -1.0)
-        // T1 -> T2 Link (H6: -0.1)
-        // T2 Term (H5: -1.0)
-        // Total cost = -2.1
-        // (Alternative without link: H1(-1) + H2(-1) + H4(-1) + H5(-1) = -4.0)
+        assert_eq!(res.status, OptimiserStatus::Optimal);
+        assert!((res.objective - (-2.1)).abs() < 1e-6);
+        assert!(res.selected.contains(&1), "Should initialize T1");
+        assert!(res.selected.contains(&6), "Should link T1 -> T2");
+        assert!(res.selected.contains(&5), "Should terminate T2");
+        assert_eq!(res.selected.len(), 3);
+    }
 
-        assert!(selected.contains(&1), "Should initialize T1");
-        assert!(selected.contains(&6), "Should link T1 -> T2");
-        assert!(selected.contains(&5), "Should terminate T2");
-        assert_eq!(selected.len(), 3);
+    #[test]
+    fn test_optimiser_branch_division() {
+        // Parent T1 divides into T2 and T3
+        let mut hypotheses = Vec::new();
+        for id in [1, 2, 3] {
+            hypotheses.push(Hypothesis::new(HypothesisType::FalsePositive, id, -20.0));
+            hypotheses.push(Hypothesis::new(HypothesisType::InitBorder, id, -5.0));
+            hypotheses.push(Hypothesis::new(HypothesisType::TermBorder, id, -5.0));
+        }
+        // T1 init at start is cheap; T2 & T3 terminate at end is cheap
+        hypotheses[1].probability = -0.1; // T1 Init
+        hypotheses[5].probability = -0.1; // T2 Term
+        hypotheses[8].probability = -0.1; // T3 Term
+
+        let mut branch = Hypothesis::new(HypothesisType::Branch, 1, -0.2);
+        branch.child_one_id = 2;
+        branch.child_two_id = 3;
+        hypotheses.push(branch);
+
+        let opt = TrackOptimiser::new(&hypotheses);
+        let res = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .expect("Should solve division");
+
+        assert_eq!(res.status, OptimiserStatus::Optimal);
+        assert!(res.selected.contains(&1), "T1 Init");
+        assert!(res.selected.contains(&9), "T1 -> (T2, T3) Branch");
+        assert!(res.selected.contains(&5), "T2 Term");
+        assert!(res.selected.contains(&8), "T3 Term");
+        assert_eq!(res.selected.len(), 4);
+    }
+
+    #[test]
+    fn test_optimiser_fractional_lp_relaxation_hypergraph() {
+        // Construct a 3-track hypergraph where the LP relaxation is strictly fractional (0.5 each)
+        // for three overlapping branches, verifying true integer MILP solving.
+        // Tracks 1, 2, 3 all have Init & Term with cost -1.0, FP with cost -10.0.
+        // Branches:
+        //   B1: 1 -> (2, 3) cost -0.1
+        //   B2: 2 -> (1, 3) cost -0.1
+        //   B3: 3 -> (1, 2) cost -0.1
+        // LP relaxation can set B1=B2=B3=0.5 (outflow 0.5, inflow 1.0) + Term=0.5 for each:
+        //   obj_LP = 3*(-0.05) + 3*(-0.5) = -1.65 (strictly better than any integer solution!).
+        // Best integer solution picks at most ONE branch (e.g. B1: 1 -> (2, 3)), plus Init(1), Term(2), Term(3):
+        //   obj_ILP = -0.1 + -1.0 + -1.0 + -1.0 = -3.1.
+        let mut hypotheses = Vec::new();
+        for id in [1, 2, 3] {
+            hypotheses.push(Hypothesis::new(HypothesisType::FalsePositive, id, -10.0));
+            hypotheses.push(Hypothesis::new(HypothesisType::Init, id, -1.0));
+            hypotheses.push(Hypothesis::new(HypothesisType::Term, id, -1.0));
+        }
+
+        for &(p, c1, c2) in &[(1, 2, 3), (2, 1, 3), (3, 1, 2)] {
+            let mut b = Hypothesis::new(HypothesisType::Branch, p, -0.1);
+            b.child_one_id = c1;
+            b.child_two_id = c2;
+            hypotheses.push(b);
+        }
+
+        let opt = TrackOptimiser::new(&hypotheses);
+        let res = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .expect("Should find optimal integer solution");
+
+        assert_eq!(res.status, OptimiserStatus::Optimal);
+        assert!((res.objective - (-3.1)).abs() < 1e-6);
+        assert_eq!(res.selected.len(), 4);
+    }
+
+    #[test]
+    fn test_optimiser_non_contiguous_track_ids() {
+        // Track IDs 10 and 42 (non-contiguous) linked together
+        let mut hypotheses = Vec::new();
+        hypotheses.push(Hypothesis::new(HypothesisType::Init, 10, -0.5));
+        hypotheses.push(Hypothesis::new(HypothesisType::Term, 10, -5.0));
+        hypotheses.push(Hypothesis::new(HypothesisType::Init, 42, -5.0));
+        hypotheses.push(Hypothesis::new(HypothesisType::Term, 42, -0.5));
+
+        let mut link = Hypothesis::new(HypothesisType::Link, 10, -0.1);
+        link.link_id = 42;
+        hypotheses.push(link);
+
+        let opt = TrackOptimiser::new(&hypotheses);
+        let res = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .expect("Should handle non-contiguous track IDs");
+
+        assert_eq!(res.selected, vec![0, 3, 4]);
+    }
+
+    #[test]
+    fn test_optimiser_missing_outflow_is_infeasible() {
+        // Track 1 has Init only, no outflow -> must be infeasible (not silently skipped)
+        let hypotheses = vec![Hypothesis::new(HypothesisType::Init, 1, -1.0)];
+        let opt = TrackOptimiser::new(&hypotheses);
+        let err = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, OptimiserError::Infeasible(_)));
+    }
+
+    #[test]
+    fn test_optimiser_rejects_zero_track_id() {
+        let hypotheses = vec![Hypothesis::new(HypothesisType::FalsePositive, 0, -1.0)];
+        let opt = TrackOptimiser::new(&hypotheses);
+        let err = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, OptimiserError::InvalidTrackId { .. }));
+    }
+
+    #[test]
+    fn test_optimiser_rejects_unknown_hypothesis_type() {
+        let hypotheses = vec![Hypothesis::new(HypothesisType::Undefined, 1, -1.0)];
+        let opt = TrackOptimiser::new(&hypotheses);
+        let err = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            OptimiserError::UnknownHypothesisType(HypothesisType::Undefined)
+        ));
+    }
+
+    #[test]
+    fn test_optimiser_rejects_nan_probability() {
+        let hypotheses = vec![Hypothesis::new(HypothesisType::FalsePositive, 1, f64::NAN)];
+        let opt = TrackOptimiser::new(&hypotheses);
+        let err = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, OptimiserError::NonFiniteProbability { .. }));
     }
 }

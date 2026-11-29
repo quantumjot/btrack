@@ -152,7 +152,7 @@ impl<'a> HypothesisEngine<'a> {
 
     fn p_init_front(&self, trk: &Tracklet) -> f64 {
         let t = trk.track.first().unwrap().t;
-        if t < self.frame_range.0 + self.params.theta_time as usize {
+        if t >= self.frame_range.0 && ((t - self.frame_range.0) as f64) < self.params.theta_time {
             let dt = (t - self.frame_range.0 + 1) as f64;
             (-dt / self.params.lambda_time).exp()
         } else {
@@ -173,7 +173,7 @@ impl<'a> HypothesisEngine<'a> {
 
     fn p_term_back(&self, trk: &Tracklet) -> f64 {
         let t = trk.track.last().unwrap().t;
-        if self.frame_range.1 >= t && (self.frame_range.1 - t) < self.params.theta_time as usize {
+        if self.frame_range.1 >= t && ((self.frame_range.1 - t) as f64) < self.params.theta_time {
             let dt = (self.frame_range.1 - t) as f64;
             (-dt / self.params.lambda_time).exp()
         } else {
@@ -234,7 +234,9 @@ impl<'a> HypothesisEngine<'a> {
         } else {
             let n_apop_c0 = self.count_apoptosis(c0);
             let n_apop_c1 = self.count_apoptosis(c1);
-            5.0 + 10.0 * self.p_dead(c0, n_apop_c0) + 10.0 * self.p_dead(c1, n_apop_c1)
+            let weight =
+                5.0 + 10.0 * self.p_dead(c0, n_apop_c0) + 10.0 * self.p_dead(c1, n_apop_c1);
+            return (-weight / (2.0 * self.params.lambda_branch)).exp();
         };
 
         let daughter_angle = 1.0 - ((1.0 - statrs::function::erf::erf(dot_product * 3.0)) / 2.0);
@@ -242,11 +244,14 @@ impl<'a> HypothesisEngine<'a> {
     }
 
     /// Evaluates and generates all association hypotheses for tracks in the manager.
-    pub fn create(&mut self, manager: &TrackManager) -> Vec<Hypothesis> {
+    pub fn create(&mut self, manager: &mut TrackManager) -> Vec<Hypothesis> {
         let mut hypotheses = Vec::with_capacity(manager.num_tracks() * 5);
         if manager.num_tracks() == 0 {
             return hypotheses;
         }
+
+        let store_graph = manager.store_candidate_graph;
+        let mut hyperlink_edges: Vec<(i64, i64, f64)> = Vec::new();
 
         self.cube.clear();
         for (idx, trk) in manager.tracks.iter().enumerate() {
@@ -266,11 +271,10 @@ impl<'a> HypothesisEngine<'a> {
             if self.hypothesis_allowed(HypothesisType::Init) {
                 let d_start = self.dist_from_border(trk, true);
                 let first_t = trk.track.first().unwrap().t;
+                let near_front = first_t >= self.frame_range.0
+                    && ((first_t - self.frame_range.0) as f64) < self.params.theta_time;
 
-                if self.params.relax
-                    || first_t < self.frame_range.0 + self.params.theta_time as usize
-                    || d_start < self.params.theta_dist
-                {
+                if self.params.relax || near_front || d_start < self.params.theta_dist {
                     let p_border = self.p_init_border(trk);
                     let p_front = self.p_init_front(trk);
 
@@ -282,7 +286,7 @@ impl<'a> HypothesisEngine<'a> {
                         };
                         hypotheses.push(Hypothesis::new(h_type, trk.id, safe_log(p_border) + log_p_tp_half));
                     } else {
-                        let h_type = if first_t >= self.frame_range.0 + self.params.theta_time as usize {
+                        let h_type = if !near_front {
                             HypothesisType::InitLazy
                         } else {
                             HypothesisType::InitFront
@@ -296,11 +300,10 @@ impl<'a> HypothesisEngine<'a> {
             if self.hypothesis_allowed(HypothesisType::Term) {
                 let d_stop = self.dist_from_border(trk, false);
                 let last_t = trk.track.last().unwrap().t;
+                let near_back = self.frame_range.1 >= last_t
+                    && ((self.frame_range.1 - last_t) as f64) < self.params.theta_time;
 
-                if self.params.relax
-                    || last_t > self.frame_range.1 - self.params.theta_time as usize
-                    || d_stop < self.params.theta_dist
-                {
+                if self.params.relax || near_back || d_stop < self.params.theta_dist {
                     let p_border = self.p_term_border(trk);
                     let p_back = self.p_term_back(trk);
 
@@ -312,7 +315,7 @@ impl<'a> HypothesisEngine<'a> {
                         };
                         hypotheses.push(Hypothesis::new(h_type, trk.id, safe_log(p_border) + log_p_tp_half));
                     } else {
-                        let h_type = if last_t <= self.frame_range.1 - self.params.theta_time as usize {
+                        let h_type = if !near_back {
                             HypothesisType::TermLazy
                         } else {
                             HypothesisType::TermBack
@@ -330,8 +333,9 @@ impl<'a> HypothesisEngine<'a> {
             }
 
             // 5. Linkage and Division candidates
-            let end_pos = trk.track.last().unwrap().position();
-            let end_t = trk.track.last().unwrap().t;
+            let end_obj = trk.track.last().unwrap();
+            let end_pos = end_obj.position();
+            let end_t = end_obj.t;
 
             let candidate_indices = self.cube.get_candidates(&end_pos, end_t);
             let mut valid_conflicts = Vec::new();
@@ -341,8 +345,9 @@ impl<'a> HypothesisEngine<'a> {
                     continue;
                 }
                 let cand_trk = &manager.tracks[cand_idx];
-                let start_pos = cand_trk.track.first().unwrap().position();
-                let start_t = cand_trk.track.first().unwrap().t;
+                let start_obj = cand_trk.track.first().unwrap();
+                let start_pos = start_obj.position();
+                let start_t = start_obj.t;
 
                 if start_t <= end_t {
                     continue;
@@ -361,6 +366,10 @@ impl<'a> HypothesisEngine<'a> {
                     let mut h = Hypothesis::new(HypothesisType::Link, trk.id, score);
                     h.link_id = cand_trk.id;
                     hypotheses.push(h);
+
+                    if store_graph {
+                        hyperlink_edges.push((end_obj.id, start_obj.id, score.exp()));
+                    }
                 }
 
                 valid_conflicts.push(cand_idx);
@@ -382,11 +391,95 @@ impl<'a> HypothesisEngine<'a> {
                         h.child_one_id = c0.id;
                         h.child_two_id = c1.id;
                         hypotheses.push(h);
+
+                        if store_graph {
+                            let prob = score.exp();
+                            hyperlink_edges.push((end_obj.id, c0.track.first().unwrap().id, prob));
+                            hyperlink_edges.push((end_obj.id, c1.track.first().unwrap().id, prob));
+                        }
                     }
                 }
             }
         }
 
+        if store_graph {
+            for (src, dst, prob) in hyperlink_edges {
+                manager.push_edge(src, dst, prob, 1); // GRAPH_EDGE_hyperlink = 1
+            }
+        }
+
         hypotheses
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::MotionModel;
+    use crate::types::TrackObject;
+    use nalgebra::DMatrix;
+
+    fn dummy_motion_model() -> MotionModel {
+        MotionModel::new(
+            DMatrix::identity(6, 6),
+            DMatrix::zeros(3, 6),
+            DMatrix::identity(6, 6),
+            DMatrix::identity(3, 3),
+            DMatrix::identity(6, 6),
+        )
+    }
+
+    #[test]
+    fn test_short_frame_range_no_underflow() {
+        let mut mgr = TrackManager::new();
+        let mm = dummy_motion_model();
+        let trk = Tracklet::new(1, TrackObject::new(1, 50.0, 50.0, 0.0, 1), 5, mm);
+        mgr.push_track(trk);
+
+        let vol = ImagingVolume::new((0.0, 100.0), (0.0, 100.0), (0.0, 0.0));
+        let mut params = HypothesisParams::default();
+        params.theta_time = 10.0; // larger than frame_range.1 (2)
+        params.relax = false;
+
+        let mut engine = HypothesisEngine::new(params, &vol, (0, 2));
+        let hyps = engine.create(&mut mgr);
+        assert!(hyps.iter().any(|h| h.hypothesis_type == HypothesisType::InitFront));
+        assert!(hyps.iter().any(|h| h.hypothesis_type == HypothesisType::TermBack));
+    }
+
+    #[test]
+    fn test_p_branch_non_mitotic_early_return() {
+        let mm = dummy_motion_model();
+        let parent = Tracklet::new(1, TrackObject::new(1, 50.0, 50.0, 0.0, 0), 5, mm.clone());
+        // Daughters on exact opposite sides (dot_product = -1.0 -> daughter_angle ~ 0.0)
+        let c0 = Tracklet::new(2, TrackObject::new(2, 40.0, 50.0, 0.0, 1), 5, mm.clone());
+        let c1 = Tracklet::new(3, TrackObject::new(3, 60.0, 50.0, 0.0, 1), 5, mm);
+
+        let vol = ImagingVolume::new((0.0, 100.0), (0.0, 100.0), (0.0, 0.0));
+        let params = HypothesisParams::default();
+        let engine = HypothesisEngine::new(params.clone(), &vol, (0, 10));
+
+        let p = engine.p_branch(&parent, &c0, &c1);
+        let expected = (-5.0 / (2.0 * params.lambda_branch)).exp();
+        assert!(
+            (p - expected).abs() < 1e-12,
+            "Non-mitotic branch should not multiply by daughter_angle: got {p}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn test_candidate_graph_stores_hyperlinks() {
+        let mut mgr = TrackManager::new();
+        mgr.store_candidate_graph = true;
+        let mm = dummy_motion_model();
+
+        mgr.push_track(Tracklet::new(1, TrackObject::new(10, 50.0, 50.0, 0.0, 0), 5, mm.clone()));
+        mgr.push_track(Tracklet::new(2, TrackObject::new(20, 52.0, 50.0, 0.0, 1), 5, mm));
+
+        let vol = ImagingVolume::new((0.0, 100.0), (0.0, 100.0), (0.0, 0.0));
+        let mut engine = HypothesisEngine::new(HypothesisParams::default(), &vol, (0, 10));
+        let _hyps = engine.create(&mut mgr);
+
+        assert!(mgr.graph_edges.iter().any(|e| e.source == 10 && e.target == 20 && e.edge_type == 1));
     }
 }

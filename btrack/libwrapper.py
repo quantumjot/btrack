@@ -33,7 +33,7 @@ class RustLibraryWrapper:
     """Wrapper interfacing with the pure Rust `btrack_core` backend."""
 
     def new_interface(self, verbose: bool = True) -> _btrack_core.BayesianTracker:
-        return _btrack_core.BayesianTracker(verbose)
+        return _btrack_core.BayesianTracker(verbose=bool(verbose))
 
     def del_interface(self, engine: _btrack_core.BayesianTracker) -> None:
         pass

@@ -105,7 +105,14 @@ class TrackOptimiser:
         if self.options:
             logger.info(f"Using optimizer options: {self.options}...")
 
-        logger.info("Optimizing with pure Rust ILP solver...")
-        results = _btrack_core.optimise_hypotheses(list(self.hypotheses))
+        logger.info("Optimizing with pure Rust MILP solver (microlp)...")
+        try:
+            results = _btrack_core.optimise_hypotheses(
+                list(self.hypotheses),
+                options=self.options,
+            )
+        except RuntimeError as err:
+            logger.warning(f"Optimizer failed: {err}")
+            return []
         logger.info(f"Optimization complete. (Selected {len(results)} hypotheses)")
         return results

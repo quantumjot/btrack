@@ -87,6 +87,130 @@ pub fn multivariate_erf_fast(
     }
 }
 
+/// Precomputed full-covariance eigenbasis parameters for exact rotated `erf` box integration.
+///
+/// For innovation covariance `S = Q Λ Q^T`, rotating the innovation `nu' = Q^T nu` into the
+/// principal-axis frame decouples correlated axes exactly so the box integral `[-accuracy, +accuracy]`
+/// can be evaluated along each principal axis with `inv_denom[i] = 1 / sqrt(2 * lambda_i)`.
+#[derive(Debug, Clone, Copy)]
+pub struct GaussianLikelihoodParams {
+    pub mu: [f64; 3],
+    /// Orthonormal eigenvector rows `Q^T` (2x2 used in 2D, 3x3 in 3D).
+    pub rot_t: [[f64; 3]; 3],
+    /// `1.0 / (sqrt(lambda_i) * sqrt(2))` along each principal axis.
+    pub inv_denom: [f64; 3],
+    pub accuracy: f64,
+    pub is_2d: bool,
+}
+
+/// Precomputes the symmetric eigendecomposition `S = Q Λ Q^T` once per active track for
+/// full-covariance Mahalanobis `erf` likelihood evaluation.
+#[inline]
+pub fn precompute_gaussian_params(
+    pred: &Prediction,
+    accuracy: f64,
+    is_2d: bool,
+) -> GaussianLikelihoodParams {
+    let mu = [pred.mu[0], pred.mu[1], pred.mu[2]];
+    let mut rot_t = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut inv_denom = [0.0; 3];
+
+    if is_2d {
+        let s00 = pred.covar[(0, 0)].max(1e-12);
+        let s11 = pred.covar[(1, 1)].max(1e-12);
+        let s01 = 0.5 * (pred.covar[(0, 1)] + pred.covar[(1, 0)]);
+
+        if s01.abs() <= 1e-12 {
+            // Fast path: already diagonal
+            inv_denom[0] = 1.0 / (s00.sqrt() * ROOT_TWO);
+            inv_denom[1] = 1.0 / (s11.sqrt() * ROOT_TWO);
+        } else {
+            // Closed-form 2x2 symmetric eigendecomposition
+            let tr = s00 + s11;
+            let diff = s00 - s11;
+            let disc = (diff * diff + 4.0 * s01 * s01).sqrt();
+            let lam0 = (0.5 * (tr + disc)).max(1e-12);
+            let lam1 = (0.5 * (tr - disc)).max(1e-12);
+
+            let theta = 0.5 * (2.0 * s01).atan2(diff);
+            let (sin_t, cos_t) = theta.sin_cos();
+            // Q = [[cos, -sin], [sin, cos]] => Q^T = [[cos, sin], [-sin, cos]]
+            rot_t[0][0] = cos_t;
+            rot_t[0][1] = sin_t;
+            rot_t[1][0] = -sin_t;
+            rot_t[1][1] = cos_t;
+
+            inv_denom[0] = 1.0 / (lam0.sqrt() * ROOT_TWO);
+            inv_denom[1] = 1.0 / (lam1.sqrt() * ROOT_TWO);
+        }
+    } else {
+        let s00 = pred.covar[(0, 0)].max(1e-12);
+        let s11 = pred.covar[(1, 1)].max(1e-12);
+        let s22 = pred.covar[(2, 2)].max(1e-12);
+        let s01 = 0.5 * (pred.covar[(0, 1)] + pred.covar[(1, 0)]);
+        let s02 = 0.5 * (pred.covar[(0, 2)] + pred.covar[(2, 0)]);
+        let s12 = 0.5 * (pred.covar[(1, 2)] + pred.covar[(2, 1)]);
+
+        if s01.abs() <= 1e-12 && s02.abs() <= 1e-12 && s12.abs() <= 1e-12 {
+            inv_denom[0] = 1.0 / (s00.sqrt() * ROOT_TWO);
+            inv_denom[1] = 1.0 / (s11.sqrt() * ROOT_TWO);
+            inv_denom[2] = 1.0 / (s22.sqrt() * ROOT_TWO);
+        } else {
+            let s = nalgebra::Matrix3::new(s00, s01, s02, s01, s11, s12, s02, s12, s22);
+            let eig = s.symmetric_eigen();
+            for i in 0..3 {
+                let lam = eig.eigenvalues[i].max(1e-12);
+                inv_denom[i] = 1.0 / (lam.sqrt() * ROOT_TWO);
+                // Column i of Q is row i of Q^T
+                rot_t[i][0] = eig.eigenvectors[(0, i)];
+                rot_t[i][1] = eig.eigenvectors[(1, i)];
+                rot_t[i][2] = eig.eigenvectors[(2, i)];
+            }
+        }
+    }
+
+    GaussianLikelihoodParams {
+        mu,
+        rot_t,
+        inv_denom,
+        accuracy,
+        is_2d,
+    }
+}
+
+/// Evaluates the full-covariance rotated `erf` box integral in the principal-axis frame of `S_t`.
+///
+/// Reduces identically to `multivariate_erf_fast` when `S_t` is diagonal, and captures full
+/// off-diagonal covariance correlations when `S_t` is anisotropic.
+#[inline]
+pub fn multivariate_gaussian_likelihood(
+    params: &GaussianLikelihoodParams,
+    obj_pos: &[f64; 3],
+) -> f64 {
+    let dx = obj_pos[0] - params.mu[0];
+    let dy = obj_pos[1] - params.mu[1];
+    let acc = params.accuracy;
+
+    let phi = if params.is_2d {
+        let u0 = params.rot_t[0][0] * dx + params.rot_t[0][1] * dy;
+        let u1 = params.rot_t[1][0] * dx + params.rot_t[1][1] * dy;
+        let p0 = 0.5 * (erf((u0 + acc) * params.inv_denom[0]) - erf((u0 - acc) * params.inv_denom[0]));
+        let p1 = 0.5 * (erf((u1 + acc) * params.inv_denom[1]) - erf((u1 - acc) * params.inv_denom[1]));
+        p0 * p1
+    } else {
+        let dz = obj_pos[2] - params.mu[2];
+        let u0 = params.rot_t[0][0] * dx + params.rot_t[0][1] * dy + params.rot_t[0][2] * dz;
+        let u1 = params.rot_t[1][0] * dx + params.rot_t[1][1] * dy + params.rot_t[1][2] * dz;
+        let u2 = params.rot_t[2][0] * dx + params.rot_t[2][1] * dy + params.rot_t[2][2] * dz;
+        let p0 = 0.5 * (erf((u0 + acc) * params.inv_denom[0]) - erf((u0 - acc) * params.inv_denom[0]));
+        let p1 = 0.5 * (erf((u1 + acc) * params.inv_denom[1]) - erf((u1 - acc) * params.inv_denom[1]));
+        let p2 = 0.5 * (erf((u2 + acc) * params.inv_denom[2]) - erf((u2 - acc) * params.inv_denom[2]));
+        p0 * p1 * p2
+    };
+
+    if phi.is_finite() { phi } else { 0.0 }
+}
+
 /// Computes the Euclidean L2 norm of a feature slice.
 #[inline]
 pub fn feature_norm(f: &[f64]) -> f64 {
@@ -269,5 +393,29 @@ mod tests {
 
         let p_3d_a = multivariate_erf_fast(&mu, &inv_a, &pos, 2.0, false);
         assert!(p_2d_a > p_3d_a, "2D erf should not be attenuated by flat z-axis factor");
+    }
+
+    #[test]
+    fn test_full_covariance_gaussian_captures_off_diagonal_correlation() {
+        let mu = DVector::from_vec(vec![0.0, 0.0, 0.0]);
+        // Strongly positively correlated x-y covariance: variance 4, covariance +3.5
+        let mut cov = DMatrix::zeros(3, 3);
+        cov[(0, 0)] = 4.0;
+        cov[(1, 1)] = 4.0;
+        cov[(0, 1)] = 3.5;
+        cov[(1, 0)] = 3.5;
+        cov[(2, 2)] = 1.0;
+
+        let pred = Prediction::new(mu, cov);
+        let params = precompute_gaussian_params(&pred, 2.0, true);
+
+        // Point along the correlated major axis (2, 2) vs orthogonal minor axis (2, -2)
+        // Both have identical Euclidean distance from (0, 0), but (2, 2) has much smaller Mahalanobis distance
+        let p_major = multivariate_gaussian_likelihood(&params, &[2.0, 2.0, 0.0]);
+        let p_minor = multivariate_gaussian_likelihood(&params, &[2.0, -2.0, 0.0]);
+        assert!(
+            p_major > p_minor * 5.0,
+            "Full-covariance Gaussian must strongly prefer major axis: major={p_major}, minor={p_minor}"
+        );
     }
 }

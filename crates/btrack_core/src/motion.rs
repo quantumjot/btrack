@@ -244,6 +244,85 @@ impl MotionModel {
         }
     }
 
+    /// Runs a Rauch-Tung-Striebel (RTS) backward smoothing pass over a sequence of
+    /// forward-filtered Kalman states `(x_{k|k}, P_{k|k})` with inter-frame gaps `dts[k] = t[k+1] - t[k]`.
+    ///
+    /// Produces minimum-variance posterior estimates `(x_{k|T}, P_{k|T})` incorporating both
+    /// past and future observations (particularly improving dummy gap interpolation).
+    pub fn rts_smooth(&self, filtered: &[Prediction], dts: &[usize]) -> Vec<Prediction> {
+        let n = filtered.len();
+        if n <= 1 || dts.len() + 1 != n {
+            return filtered.to_vec();
+        }
+
+        let mut smoothed = filtered.to_vec();
+
+        match &self.storage {
+            KalmanStorage::Fixed6x3 { a, q, .. } => {
+                let a_t = a.transpose();
+                for k in (0..(n - 1)).rev() {
+                    let dt = dts[k].max(1);
+                    let x_k = SVector::<f64, 6>::from_column_slice(filtered[k].mu.as_slice());
+                    let p_k = SMatrix::<f64, 6, 6>::from_column_slice(filtered[k].covar.as_slice());
+
+                    // Propagate dt steps: F = A^dt, x_pred = F x_k, P_pred = F P_k F^T + Q_dt
+                    let mut f_mat = *a;
+                    let mut p_pred = *a * p_k * a_t + *q;
+                    for _ in 1..dt {
+                        f_mat = *a * f_mat;
+                        p_pred = *a * p_pred * a_t + *q;
+                    }
+                    let x_pred = f_mat * x_k;
+
+                    let Some(p_pred_inv) = p_pred.try_inverse() else {
+                        continue;
+                    };
+
+                    let gain = p_k * f_mat.transpose() * p_pred_inv;
+                    let x_next_s = SVector::<f64, 6>::from_column_slice(smoothed[k + 1].mu.as_slice());
+                    let p_next_s =
+                        SMatrix::<f64, 6, 6>::from_column_slice(smoothed[k + 1].covar.as_slice());
+
+                    let x_s = x_k + gain * (x_next_s - x_pred);
+                    let p_s = p_k + gain * (p_next_s - p_pred) * gain.transpose();
+
+                    smoothed[k] = Prediction::new(
+                        DVector::from_column_slice(x_s.as_slice()),
+                        DMatrix::from_column_slice(6, 6, p_s.as_slice()),
+                    );
+                }
+            }
+            KalmanStorage::Dynamic { a, q, .. } => {
+                let a_t = a.transpose();
+                for k in (0..(n - 1)).rev() {
+                    let dt = dts[k].max(1);
+                    let x_k = &filtered[k].mu;
+                    let p_k = &filtered[k].covar;
+
+                    let mut f_mat = a.clone();
+                    let mut p_pred = a * p_k * &a_t + q;
+                    for _ in 1..dt {
+                        f_mat = a * &f_mat;
+                        p_pred = a * &p_pred * &a_t + q;
+                    }
+                    let x_pred = &f_mat * x_k;
+
+                    let Some(p_pred_inv) = p_pred.clone().try_inverse() else {
+                        continue;
+                    };
+
+                    let gain = p_k * f_mat.transpose() * p_pred_inv;
+                    let x_s = x_k + &gain * (&smoothed[k + 1].mu - &x_pred);
+                    let p_s = p_k + &gain * (&smoothed[k + 1].covar - &p_pred) * gain.transpose();
+
+                    smoothed[k] = Prediction::new(x_s, p_s);
+                }
+            }
+        }
+
+        smoothed
+    }
+
     /// Runs a Kalman filter update with a new observation (or dummy observation),
     /// using the numerically stable Joseph form for the covariance update.
     pub fn update(&mut self, obj: &TrackObject) {
@@ -320,7 +399,7 @@ impl MotionModel {
                     return;
                 };
 
-                let k = &p_pred * &h_trans * s_inv;
+                let k = &p_pred * &h_trans * &s_inv;
                 let mut z = DVector::zeros(self.measurements);
                 if self.measurements > 0 {
                     z[0] = obj.x;
@@ -332,7 +411,7 @@ impl MotionModel {
                     z[2] = obj.z;
                 }
                 let innovation = z - &*h * &x_hat_pred;
-                let x_hat_new = &x_hat_pred + &k * innovation;
+                let x_hat_new = &x_hat_pred + &k * &innovation;
 
                 if self.states >= 3 {
                     self.motion_vector = Vector3::new(
@@ -476,5 +555,44 @@ mod tests {
         model.update(&dummy);
         let pred2 = model.predict_measurement();
         assert!(pred2.covar[(0, 0)] > pred1.covar[(0, 0)], "Uncertainty should grow across dummy frames");
+    }
+
+    #[test]
+    fn test_rts_smoother_interpolates_dummy_gap_and_reduces_uncertainty() {
+        let mut a = DMatrix::identity(6, 6);
+        a[(0, 3)] = 1.0;
+        a[(1, 4)] = 1.0;
+        a[(2, 5)] = 1.0;
+
+        let mut h = DMatrix::zeros(3, 6);
+        h[(0, 0)] = 1.0;
+        h[(1, 1)] = 1.0;
+        h[(2, 2)] = 1.0;
+
+        let p = DMatrix::identity(6, 6) * 5.0;
+        let r = DMatrix::identity(3, 3) * 0.1;
+        let q = DMatrix::identity(6, 6) * 0.1;
+
+        let mut model = MotionModel::new(a, h, p, r, q);
+        let o0 = TrackObject::new(0, 0.0, 0.0, 0.0, 0);
+        let o1 = TrackObject::new_dummy(1, 0.0, 0.0, 0.0); // dummy at t=1 (forward pred stayed near 0)
+        let o2 = TrackObject::new(2, 10.0, 0.0, 0.0, 2);   // reappears at x=10 at t=2
+
+        model.setup(&o0);
+        let mut filtered = vec![model.predict()];
+        model.update(&o1);
+        filtered.push(model.predict());
+        model.update(&o2);
+        filtered.push(model.predict());
+
+        let smoothed = model.rts_smooth(&filtered, &[1, 1]);
+        // Forward filter at t=1 had x ~ 0; RTS smoother should pull it toward the midpoint ~ 5.0
+        assert!(
+            smoothed[1].mu[0] > 3.0 && smoothed[1].mu[0] < 7.0,
+            "RTS should pull dummy gap toward midpoint ~5.0, got {}",
+            smoothed[1].mu[0]
+        );
+        // Smoothed variance at t=1 must be strictly smaller than forward-filtered variance
+        assert!(smoothed[1].covar[(0, 0)] < filtered[1].covar[(0, 0)]);
     }
 }

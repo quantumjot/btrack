@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::hypothesis::Hypothesis;
+use crate::pdf::cosine_similarity;
 use crate::tracklet::Tracklet;
-use crate::types::{HypothesisType, TrackObject};
+use crate::types::{HypothesisType, ObjectStateLabel, TrackObject};
 
 /// Directed graph edge representation for candidate linkages.
 #[derive(Debug, Clone)]
@@ -167,6 +168,7 @@ impl TrackManager {
 
         for trk in self.tracks.iter_mut() {
             trk.trim();
+            trk.smooth();
 
             for obj in trk.track.iter_mut() {
                 if obj.dummy {
@@ -183,6 +185,104 @@ impl TrackManager {
                 trk.parent = trk.id;
             }
         }
+    }
+
+    /// Splits tracklets at internal anomalies before global MILP optimization so Stage 2 can
+    /// re-solve ambiguous crossings or divisions:
+    /// * Forbidden mitotic transitions (`Metaphase`/`Prometaphase` -> `Anaphase`)
+    /// * Severe visual feature inversions between consecutive real observations (`cosine_similarity < 0.25`,
+    ///   i.e. raw cosine `< -0.5`) when appearance features are present.
+    ///
+    /// Returns the number of splits performed.
+    pub fn split_ambiguous_tracks(&mut self) -> usize {
+        let mut max_id = self.tracks.iter().map(|t| t.id).max().unwrap_or(0);
+        let mut new_tracks: Vec<Tracklet> = Vec::with_capacity(self.tracks.len());
+        let mut total_splits = 0usize;
+
+        for trk in self.tracks.drain(..) {
+            if trk.track.len() < 2 {
+                new_tracks.push(trk);
+                continue;
+            }
+
+            let mut split_points: Vec<usize> = Vec::new();
+            let mut prev_real_idx: Option<usize> = None;
+
+            for i in 0..trk.track.len() {
+                if trk.track[i].dummy {
+                    continue;
+                }
+                if let Some(p_idx) = prev_real_idx {
+                    let prev_obj = &trk.track[p_idx];
+                    let curr_obj = &trk.track[i];
+
+                    let forbidden_mitosis = (prev_obj.label == ObjectStateLabel::Metaphase as u32
+                        || prev_obj.label == ObjectStateLabel::Prometaphase as u32)
+                        && curr_obj.label == ObjectStateLabel::Anaphase as u32;
+
+                    let visual_inversion = !prev_obj.features.is_empty()
+                        && prev_obj.features.len() == curr_obj.features.len()
+                        && cosine_similarity(
+                            prev_obj.features.as_slice(),
+                            curr_obj.features.as_slice(),
+                        ) < 0.25;
+
+                    if forbidden_mitosis || visual_inversion {
+                        split_points.push(i);
+                    }
+                }
+                prev_real_idx = Some(i);
+            }
+
+            if split_points.is_empty() {
+                new_tracks.push(trk);
+                continue;
+            }
+
+            total_splits += split_points.len();
+            let base_mm = trk.motion_model.clone();
+            let max_lost = trk.max_lost;
+            let orig_id = trk.id;
+            let objects = trk.track;
+
+            let mut start = 0usize;
+            split_points.push(objects.len());
+
+            for (seg_idx, end) in split_points.into_iter().enumerate() {
+                // Trim leading/trailing dummies from each segment
+                let mut seg_start = start;
+                while seg_start < end && objects[seg_start].dummy {
+                    seg_start += 1;
+                }
+                let mut seg_end = end;
+                while seg_end > seg_start && objects[seg_end - 1].dummy {
+                    seg_end -= 1;
+                }
+
+                if seg_start < seg_end {
+                    let seg_id = if seg_idx == 0 {
+                        orig_id
+                    } else {
+                        max_id += 1;
+                        max_id
+                    };
+                    let mut seg_trk = Tracklet::new(
+                        seg_id,
+                        objects[seg_start].clone(),
+                        max_lost,
+                        base_mm.clone(),
+                    );
+                    for obj in &objects[(seg_start + 1)..seg_end] {
+                        seg_trk.append(obj.clone(), true);
+                    }
+                    new_tracks.push(seg_trk);
+                }
+                start = end;
+            }
+        }
+
+        self.tracks = new_tracks;
+        total_splits
     }
 
     /// Merges linked tracklets, assigns branch daughter relationships, removes fragments,
@@ -397,5 +497,29 @@ mod tests {
         assert_eq!(merged.length(), 4);
         assert_eq!(merged.track[0].id, 1);
         assert_eq!(merged.track[3].id, 4);
+    }
+
+    #[test]
+    fn test_split_ambiguous_tracks_breaks_forbidden_mitosis_and_visual_jump() {
+        let mut mgr = TrackManager::new();
+        let mm = test_motion_model();
+
+        let mut o0 = TrackObject::new(1, 10.0, 10.0, 0.0, 0);
+        o0.label = ObjectStateLabel::Metaphase as u32;
+        let mut o1 = TrackObject::new(2, 12.0, 10.0, 0.0, 1);
+        o1.label = ObjectStateLabel::Anaphase as u32;
+        let o2 = TrackObject::new(3, 14.0, 10.0, 0.0, 2);
+
+        let mut trk = Tracklet::new(1, o0, 5, mm);
+        trk.append(o1, false);
+        trk.append(o2, false);
+        mgr.push_track(trk);
+
+        let splits = mgr.split_ambiguous_tracks();
+        assert_eq!(splits, 1);
+        assert_eq!(mgr.num_tracks(), 2);
+        assert_eq!(mgr.tracks[0].length(), 1);
+        assert_eq!(mgr.tracks[1].length(), 2);
+        assert_ne!(mgr.tracks[0].id, mgr.tracks[1].id);
     }
 }

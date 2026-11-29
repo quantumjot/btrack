@@ -149,6 +149,32 @@ impl Tracklet {
         trimmed
     }
 
+    /// Runs an RTS backward smoothing pass over the tracklet's Kalman trajectory,
+    /// updating interior dummy positions and filtered states (`k >= 1`) with smoothed
+    /// posterior estimates while keeping `kalman[0]` anchored at the initial observation.
+    pub fn smooth(&mut self) {
+        let n = self.track.len();
+        if n <= 2 || self.kalman.len() != n {
+            return;
+        }
+        let mut dts = Vec::with_capacity(n - 1);
+        for i in 0..(n - 1) {
+            dts.push(self.track[i + 1].t.saturating_sub(self.track[i].t).max(1));
+        }
+        let smoothed = self.motion_model.rts_smooth(&self.kalman, &dts);
+        for i in 1..n {
+            if self.track[i].dummy {
+                let mu = &smoothed[i].mu;
+                if mu.len() >= 3 {
+                    self.track[i].x = mu[0];
+                    self.track[i].y = mu[1];
+                    self.track[i].z = mu[2];
+                }
+            }
+            self.kalman[i] = smoothed[i].clone();
+        }
+    }
+
     /// One-step-ahead predicted measurement `(H A x_hat)` and innovation covariance `(H (A P A^T + Q) H^T + R)`.
     pub fn predict(&self) -> Prediction {
         self.motion_model.predict_measurement()

@@ -212,16 +212,30 @@ impl<'a> HypothesisEngine<'a> {
             penalty = 10.0;
         }
 
-        // Use Kalman velocity extrapolation over dt steps when tracklet has velocity history,
-        // taking min(raw_dist, pred_dist) so moving cells get full motion credit without
-        // penalizing cells that paused just before an occlusion.
-        let d_eff = if trk1.length() >= 2 && dt >= 1.0 {
-            let pred_pos = trk1.motion_model.predict_position_after(dt.round() as usize);
+        // Use Kalman forward extrapolation AND bidirectional meeting-in-the-middle
+        // (extrapolating trk1 forward and trk2 backward) when velocity history exists,
+        // taking the minimum effective distance so moving/curving cells get motion credit
+        // without penalizing cells that paused before an occlusion.
+        let mut d_eff = d;
+        if trk1.length() >= 2 && dt >= 1.0 {
+            let dt_steps = dt.round() as usize;
+            let pred_pos = trk1.motion_model.predict_position_after(dt_steps);
             let pred_dist = (trk2.track.first().unwrap().position() - pred_pos).norm();
-            d.min(pred_dist)
-        } else {
-            d
-        };
+            d_eff = d_eff.min(pred_dist);
+
+            // Bidirectional meeting-in-the-middle using trk2's initial real velocity
+            let mut real_iter = trk2.track.iter().filter(|o| !o.dummy);
+            if let (Some(o0), Some(o1)) = (real_iter.next(), real_iter.next()) {
+                if o1.t > o0.t {
+                    let v2 = (o1.position() - o0.position()) / ((o1.t - o0.t) as f64);
+                    let fwd_steps = (dt_steps / 2).max(1);
+                    let bwd_dt = (dt - fwd_steps as f64).max(0.0);
+                    let p1_mid = trk1.motion_model.predict_position_after(fwd_steps);
+                    let p2_mid = o0.position() - v2 * bwd_dt;
+                    d_eff = d_eff.min((p1_mid - p2_mid).norm());
+                }
+            }
+        }
 
         let time_penalty = if self.params.lambda_time > 0.0 {
             (dt - 1.0).max(0.0) / self.params.lambda_time
@@ -261,8 +275,10 @@ impl<'a> HypothesisEngine<'a> {
         };
 
         let mean_dist = 0.5 * (norm_c0 + norm_c1);
+        let mid_pos = 0.5 * (c0_first.position() + c1_first.position());
+        let mid_dist = (mid_pos - parent_last.position()).norm();
         let dist_penalty = if self.params.lambda_branch > 0.0 {
-            mean_dist / self.params.lambda_branch
+            (mean_dist + 0.5 * mid_dist) / self.params.lambda_branch
         } else {
             0.0
         };
@@ -275,6 +291,15 @@ impl<'a> HypothesisEngine<'a> {
         } else {
             0.0
         };
+
+        // Daughter appearance symmetry (1.0 neutrally when visual features are absent)
+        let daughter_visual = vmf_likelihood_ratio_fast(
+            &c0.feature_ema,
+            c0.feature_ema_norm,
+            &c1.feature_ema,
+            c1.feature_ema_norm,
+            0.5 * self.params.feature_concentration,
+        );
 
         let parent_label = parent_last.label;
         let c0_label = c0_first.label;
@@ -297,15 +322,22 @@ impl<'a> HypothesisEngine<'a> {
             let n_apop_c1 = self.count_apoptosis(c1);
             let weight =
                 5.0 + 10.0 * self.p_dead(c0, n_apop_c0) + 10.0 * self.p_dead(c1, n_apop_c1);
-            return (-weight / (2.0 * self.params.lambda_branch) - dist_penalty - time_penalty).exp();
+            return (-weight / (2.0 * self.params.lambda_branch) - dist_penalty - time_penalty).exp()
+                * daughter_visual;
         };
 
         let daughter_angle = 1.0 - ((1.0 - statrs::function::erf::erf(dot_product * 3.0)) / 2.0);
-        (-weight * daughter_angle / (2.0 * self.params.lambda_branch) - dist_penalty - time_penalty).exp()
+        (-weight * daughter_angle / (2.0 * self.params.lambda_branch) - dist_penalty - time_penalty)
+            .exp()
+            * daughter_visual
     }
 
     /// Evaluates and generates all association hypotheses for tracks in the manager.
     pub fn create(&mut self, manager: &mut TrackManager) -> Vec<Hypothesis> {
+        // Split any tracklets containing internal forbidden mitotic transitions or severe
+        // visual feature inversions so the global MILP can resolve them.
+        manager.split_ambiguous_tracks();
+
         let mut hypotheses = Vec::with_capacity(manager.num_tracks() * 5);
         if manager.num_tracks() == 0 {
             return hypotheses;

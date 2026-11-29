@@ -98,6 +98,12 @@ impl TrackManager {
         // Sort tracks by start time
         self.tracks.sort_by_key(|t| t.track.first().map(|o| o.t).unwrap_or(0));
 
+        let id_to_idx: HashMap<usize, usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
         let track_ids: Vec<usize> = self.tracks.iter().map(|t| t.id).collect();
 
         for root_id in track_ids {
@@ -113,28 +119,28 @@ impl TrackManager {
             used.insert(root_id);
 
             while let Some(node) = queue.pop_front() {
-                let (child_one, child_two) = {
-                    if let Some(t) = self.get_track_by_id(node.track_id) {
+                let (child_one, child_two) = id_to_idx
+                    .get(&node.track_id)
+                    .map(|&idx| {
+                        let t = &self.tracks[idx];
                         if t.has_children() {
                             (t.child_one, t.child_two)
                         } else {
                             (0, 0)
                         }
-                    } else {
-                        (0, 0)
-                    }
-                };
+                    })
+                    .unwrap_or((0, 0));
 
                 if child_one != 0 && child_two != 0 {
                     let child_depth = node.depth + 1;
 
-                    if let Some(c1) = self.get_track_by_id_mut(child_one) {
-                        c1.root = root_id;
-                        c1.generation = child_depth;
+                    if let Some(&idx) = id_to_idx.get(&child_one) {
+                        self.tracks[idx].root = root_id;
+                        self.tracks[idx].generation = child_depth;
                     }
-                    if let Some(c2) = self.get_track_by_id_mut(child_two) {
-                        c2.root = root_id;
-                        c2.generation = child_depth;
+                    if let Some(&idx) = id_to_idx.get(&child_two) {
+                        self.tracks[idx].root = root_id;
+                        self.tracks[idx].generation = child_depth;
                     }
 
                     queue.push_back(LineageTreeNode {
@@ -186,6 +192,13 @@ impl TrackManager {
             return;
         }
 
+        let id_to_idx: HashMap<usize, usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+
         let mut links: HashMap<usize, usize> = HashMap::new();
         let mut link_targets: HashSet<usize> = HashSet::new();
         let mut branches: Vec<(usize, usize, usize)> = Vec::new();
@@ -203,7 +216,8 @@ impl TrackManager {
         // Assign fates in an order-independent way: Init* hypotheses only set fate if no
         // terminal/branch/link/FP fate has been assigned yet.
         for h in selected_hypotheses {
-            if let Some(trk) = self.get_track_by_id_mut(h.id) {
+            if let Some(&idx) = id_to_idx.get(&h.id) {
+                let trk = &mut self.tracks[idx];
                 if !is_init_fate(h.hypothesis_type) || trk.fate == HypothesisType::Undefined {
                     trk.fate = h.hypothesis_type;
                 }
@@ -223,13 +237,14 @@ impl TrackManager {
 
         // Set division branches
         for (parent_id, c1_id, c2_id) in branches {
-            if let Some(c1) = self.get_track_by_id_mut(c1_id) {
-                c1.parent = parent_id;
+            if let Some(&idx) = id_to_idx.get(&c1_id) {
+                self.tracks[idx].parent = parent_id;
             }
-            if let Some(c2) = self.get_track_by_id_mut(c2_id) {
-                c2.parent = parent_id;
+            if let Some(&idx) = id_to_idx.get(&c2_id) {
+                self.tracks[idx].parent = parent_id;
             }
-            if let Some(parent) = self.get_track_by_id_mut(parent_id) {
+            if let Some(&idx) = id_to_idx.get(&parent_id) {
+                let parent = &mut self.tracks[idx];
                 parent.child_one = c1_id;
                 parent.child_two = c2_id;
                 parent.fate = HypothesisType::Branch;
@@ -255,6 +270,9 @@ impl TrackManager {
             if used.contains(&parent_id) {
                 continue;
             }
+            let Some(&parent_idx) = id_to_idx.get(&parent_id) else {
+                continue;
+            };
 
             used.insert(parent_id);
             let mut curr = parent_id;
@@ -265,32 +283,32 @@ impl TrackManager {
                     break;
                 }
 
-                let (next_objects, next_kalman, next_pred, next_fate, next_c1, next_c2) = {
-                    if let Some(next_trk) = self.get_track_by_id_mut(next_id) {
-                        next_trk.remove_flag = true;
-                        next_trk.renamed_id = parent_id;
-                        (
-                            std::mem::take(&mut next_trk.track),
-                            std::mem::take(&mut next_trk.kalman),
-                            std::mem::take(&mut next_trk.prediction),
-                            next_trk.fate,
-                            next_trk.child_one,
-                            next_trk.child_two,
-                        )
-                    } else {
-                        break;
-                    }
+                let Some(&next_idx) = id_to_idx.get(&next_id) else {
+                    break;
                 };
 
-                if let Some(p_trk) = self.get_track_by_id_mut(parent_id) {
-                    p_trk.track.extend(next_objects);
-                    p_trk.kalman.extend(next_kalman);
-                    p_trk.prediction.extend(next_pred);
-                    p_trk.fate = next_fate;
-                    if next_c1 != 0 && next_c2 != 0 {
-                        p_trk.child_one = next_c1;
-                        p_trk.child_two = next_c2;
-                    }
+                let (next_objects, next_kalman, next_pred, next_fate, next_c1, next_c2) = {
+                    let next_trk = &mut self.tracks[next_idx];
+                    next_trk.remove_flag = true;
+                    next_trk.renamed_id = parent_id;
+                    (
+                        std::mem::take(&mut next_trk.track),
+                        std::mem::take(&mut next_trk.kalman),
+                        std::mem::take(&mut next_trk.prediction),
+                        next_trk.fate,
+                        next_trk.child_one,
+                        next_trk.child_two,
+                    )
+                };
+
+                let p_trk = &mut self.tracks[parent_idx];
+                p_trk.track.extend(next_objects);
+                p_trk.kalman.extend(next_kalman);
+                p_trk.prediction.extend(next_pred);
+                p_trk.fate = next_fate;
+                if next_c1 != 0 && next_c2 != 0 {
+                    p_trk.child_one = next_c1;
+                    p_trk.child_two = next_c2;
                 }
 
                 curr = next_id;
@@ -300,30 +318,26 @@ impl TrackManager {
         // Remove tracks marked for removal
         self.tracks.retain(|t| !t.remove_flag);
 
-        // Verify reverse parent lookups
-        let current_ids: Vec<usize> = self.tracks.iter().map(|t| t.id).collect();
-        for id in current_ids {
-            let (c1, c2) = {
-                if let Some(t) = self.get_track_by_id(id) {
-                    if t.has_children() {
-                        (t.child_one, t.child_two)
-                    } else {
-                        (0, 0)
-                    }
-                } else {
-                    (0, 0)
-                }
-            };
+        // Verify reverse parent lookups in O(N) using a fresh index map
+        let post_id_to_idx: HashMap<usize, usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, i))
+            .collect();
+        let parent_child_pairs: Vec<(usize, usize, usize)> = self
+            .tracks
+            .iter()
+            .filter(|t| t.has_children())
+            .map(|t| (t.id, t.child_one, t.child_two))
+            .collect();
 
-            if c1 != 0 {
-                if let Some(child) = self.get_track_by_id_mut(c1) {
-                    child.parent = id;
-                }
+        for (id, c1, c2) in parent_child_pairs {
+            if let Some(&idx) = post_id_to_idx.get(&c1) {
+                self.tracks[idx].parent = id;
             }
-            if c2 != 0 {
-                if let Some(child) = self.get_track_by_id_mut(c2) {
-                    child.parent = id;
-                }
+            if let Some(&idx) = post_id_to_idx.get(&c2) {
+                self.tracks[idx].parent = id;
             }
         }
 

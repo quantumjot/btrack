@@ -337,7 +337,8 @@ impl BayesianTracker {
                     );
 
                     if self.config.disallow_metaphase_anaphase_linking
-                        && last_label == ObjectStateLabel::Metaphase as u32
+                        && (last_label == ObjectStateLabel::Metaphase as u32
+                            || last_label == ObjectStateLabel::Prometaphase as u32)
                         && obj.label == ObjectStateLabel::Anaphase as u32
                     {
                         prob_assign = 0.0;
@@ -414,7 +415,22 @@ impl BayesianTracker {
 
         for (col, &trk_idx) in self.active_indices.iter().enumerate() {
             let trk = &self.manager.tracks[trk_idx];
-            let neighbors = bin.get_near(&trk.position());
+
+            let (mu, inv_denom, last_label, query_pos) = if self.config.use_motion_features {
+                let pred = trk.predict();
+                let label = trk.track.last().map(|o| o.label).unwrap_or(0);
+                let pred_pos = pred.position();
+                (
+                    [pred.mu[0], pred.mu[1], pred.mu[2]],
+                    precompute_erf_inv_denom(&pred),
+                    label,
+                    pred_pos,
+                )
+            } else {
+                ([0.0; 3], [0.0; 3], 0, trk.position())
+            };
+
+            let neighbors = bin.get_near(&query_pos);
 
             if neighbors.is_empty() {
                 for r in 0..n_obs {
@@ -423,18 +439,6 @@ impl BayesianTracker {
                 belief[(n_obs, col)] = 1.0;
                 continue;
             }
-
-            let (mu, inv_denom, last_label) = if self.config.use_motion_features {
-                let pred = trk.predict();
-                let label = trk.track.last().map(|o| o.label).unwrap_or(0);
-                (
-                    [pred.mu[0], pred.mu[1], pred.mu[2]],
-                    precompute_erf_inv_denom(&pred),
-                    label,
-                )
-            } else {
-                ([0.0; 3], [0.0; 3], 0)
-            };
 
             let (last_features, trk_norm) = if self.config.use_visual_features {
                 let f = trk.track.last().unwrap().features.as_slice();
@@ -464,7 +468,8 @@ impl BayesianTracker {
                     );
 
                     if self.config.disallow_metaphase_anaphase_linking
-                        && last_label == ObjectStateLabel::Metaphase as u32
+                        && (last_label == ObjectStateLabel::Metaphase as u32
+                            || last_label == ObjectStateLabel::Prometaphase as u32)
                         && obj.label == ObjectStateLabel::Anaphase as u32
                     {
                         prob_assign = 0.0;
@@ -572,6 +577,15 @@ impl BayesianTracker {
                             self.manager.tracks[trk_idx].append(obj.clone(), self.config.use_motion_features);
                             unassigned_tracks.remove(&trk_idx);
                             self.statistics.p_link = best_prob as f32;
+                        } else {
+                            // Exceeded max_search_radius: do not drop the observation; start a new tracklet
+                            let new_trk = Tracklet::new(
+                                self.next_track_id(),
+                                obj.clone(),
+                                self.config.max_lost,
+                                self.motion_model.clone(),
+                            );
+                            self.manager.push_track(new_trk);
                         }
                     } else {
                         // All candidates were already assigned elsewhere -> start new tracklet
@@ -765,5 +779,47 @@ mod tests {
 
         assert_eq!(info.n_tracks, 1);
         assert_eq!(tracker.manager.tracks[0].length(), 2);
+    }
+
+    #[test]
+    fn test_max_search_radius_rejection_does_not_drop_observation() {
+        let mm = test_motion_model();
+        let mut cfg = TrackerConfig::default();
+        cfg.max_search_radius = 5.0;
+        // Very small prob_not_assign so the distant observation still wins belief over lost,
+        // exercising the max_search_radius rejection branch in link().
+        cfg.prob_not_assign = 1e-90;
+        let mut tracker = BayesianTracker::new(mm, cfg);
+
+        let obj0 = TrackObject::new(1, 0.0, 0.0, 0.0, 0);
+        let obj1 = TrackObject::new(2, 20.0, 0.0, 0.0, 1); // dist = 20 > max_search_radius (5)
+        tracker.append(vec![obj0, obj1]);
+        let info = tracker.track_all().expect("Tracking should succeed");
+
+        assert_eq!(info.n_tracks, 2, "Rejected observation must start a new tracklet instead of being dropped");
+        let all_ids: HashSet<i64> = tracker
+            .manager
+            .tracks
+            .iter()
+            .flat_map(|t| t.track.iter().filter(|o| !o.dummy).map(|o| o.id))
+            .collect();
+        assert!(all_ids.contains(&1));
+        assert!(all_ids.contains(&2));
+    }
+
+    #[test]
+    fn test_prometaphase_to_anaphase_linking_blocked() {
+        let mm = test_motion_model();
+        let mut tracker = BayesianTracker::new(mm, TrackerConfig::default());
+
+        let mut obj0 = TrackObject::new(1, 10.0, 10.0, 0.0, 0);
+        obj0.label = ObjectStateLabel::Prometaphase as u32;
+        let mut obj1 = TrackObject::new(2, 10.0, 10.0, 0.0, 1);
+        obj1.label = ObjectStateLabel::Anaphase as u32;
+
+        tracker.append(vec![obj0, obj1]);
+        let info = tracker.track_all().expect("Tracking should succeed");
+
+        assert_eq!(info.n_tracks, 2, "Prometaphase -> Anaphase should not link directly");
     }
 }

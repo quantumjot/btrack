@@ -1,7 +1,7 @@
 //! Mixed-Integer Linear Programming (MILP) track association optimizer.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
 
 use microlp::{
     ComparisonOp, Error as MicroLpError, OptimizationDirection, Problem, SolutionStatus,
@@ -249,56 +249,222 @@ impl<'a> TrackOptimiser<'a> {
             }
         }
 
-        // 4. Formulate and solve the binary MILP using microlp.
-        let mut problem = Problem::new(OptimizationDirection::Maximize);
-        let mut vars = Vec::with_capacity(self.hypotheses.len());
+        // 4. Decompose into independent connected components of tracks linked by
+        //    Link / Branch / Merge hypotheses and solve each component independently.
+        let mut dsu_parent: Vec<usize> = (0..n_tracks).collect();
+        fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn dsu_union(parent: &mut [usize], a: usize, b: usize) {
+            let ra = dsu_find(parent, a);
+            let rb = dsu_find(parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
 
         for h in self.hypotheses {
-            vars.push(problem.add_binary_var(h.probability));
-        }
-
-        for row in &row_constraints {
-            let terms: Vec<(microlp::Variable, f64)> =
-                row.iter().map(|(&idx, &coeff)| (vars[idx], coeff)).collect();
-            problem.add_constraint(&terms, ComparisonOp::Eq, 1.0);
-        }
-
-        let mut solve_options = SolveOptions::default();
-        solve_options.time_limit = options.time_limit;
-        solve_options.node_limit = options.node_limit;
-        solve_options.mip_gap = options.mip_gap;
-
-        let outcome = problem.solve_with(solve_options).map_err(|e| match e {
-            MicroLpError::Infeasible => {
-                OptimiserError::Infeasible("No feasible integer assignment exists".to_string())
+            let trk = track_id_to_idx[&h.id];
+            match h.hypothesis_type {
+                HypothesisType::Link => {
+                    dsu_union(&mut dsu_parent, trk, track_id_to_idx[&h.link_id]);
+                }
+                HypothesisType::Branch => {
+                    dsu_union(&mut dsu_parent, trk, track_id_to_idx[&h.child_one_id]);
+                    dsu_union(&mut dsu_parent, trk, track_id_to_idx[&h.child_two_id]);
+                }
+                HypothesisType::Merge => {
+                    dsu_union(&mut dsu_parent, trk, track_id_to_idx[&h.parent_one_id]);
+                    dsu_union(&mut dsu_parent, trk, track_id_to_idx[&h.parent_two_id]);
+                }
+                _ => {}
             }
-            MicroLpError::Unbounded => OptimiserError::Unbounded,
-            other => OptimiserError::SolverError(other.to_string()),
-        })?;
+        }
 
-        match outcome {
-            SolveOutcome::Solution(solution) => {
-                let status = match solution.status() {
-                    SolutionStatus::Optimal => OptimiserStatus::Optimal,
-                    SolutionStatus::Feasible => OptimiserStatus::Feasible,
+        let mut comp_tracks: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for trk_idx in 0..n_tracks {
+            let root = dsu_find(&mut dsu_parent, trk_idx);
+            comp_tracks.entry(root).or_default().push(trk_idx);
+        }
+
+        let mut comp_hyps: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (k, h) in self.hypotheses.iter().enumerate() {
+            let root = dsu_find(&mut dsu_parent, track_id_to_idx[&h.id]);
+            comp_hyps.entry(root).or_default().push(k);
+        }
+
+        let solve_start = Instant::now();
+        let mut all_selected: Vec<usize> = Vec::new();
+        let mut total_objective = 0.0;
+        let mut overall_status = OptimiserStatus::Optimal;
+
+        for (root, tracks_in_comp) in &comp_tracks {
+            let hyp_indices = match comp_hyps.get(root) {
+                Some(v) if !v.is_empty() => v,
+                _ => continue,
+            };
+
+            // Fast path for isolated single-track components with no multi-track hypothesis types:
+            // optimal choice is max(best FP, best Init + best Term/Apop) in O(k).
+            let is_simple_single_track = tracks_in_comp.len() == 1
+                && hyp_indices.iter().all(|&k| {
+                    !matches!(
+                        self.hypotheses[k].hypothesis_type,
+                        HypothesisType::Link | HypothesisType::Branch | HypothesisType::Merge
+                    )
+                });
+
+            if is_simple_single_track {
+                let mut best_fp: Option<(usize, f64)> = None;
+                let mut best_init: Option<(usize, f64)> = None;
+                let mut best_term: Option<(usize, f64)> = None;
+
+                for &k in hyp_indices {
+                    let h = &self.hypotheses[k];
+                    match h.hypothesis_type {
+                        HypothesisType::FalsePositive => {
+                            if best_fp.map_or(true, |(_, p)| h.probability > p) {
+                                best_fp = Some((k, h.probability));
+                            }
+                        }
+                        HypothesisType::Init
+                        | HypothesisType::InitBorder
+                        | HypothesisType::InitFront
+                        | HypothesisType::InitLazy => {
+                            if best_init.map_or(true, |(_, p)| h.probability > p) {
+                                best_init = Some((k, h.probability));
+                            }
+                        }
+                        HypothesisType::Term
+                        | HypothesisType::TermBorder
+                        | HypothesisType::TermBack
+                        | HypothesisType::TermLazy
+                        | HypothesisType::Apop => {
+                            if best_term.map_or(true, |(_, p)| h.probability > p) {
+                                best_term = Some((k, h.probability));
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+
+                let init_term = match (best_init, best_term) {
+                    (Some((ki, pi)), Some((kt, pt))) => Some((ki, kt, pi + pt)),
+                    _ => None,
                 };
-                let selected: Vec<usize> = vars
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, &v)| solution.var_value(v).round() >= 1.0)
-                    .map(|(i, _)| i)
-                    .collect();
-                Ok(OptimiserResult {
-                    selected,
-                    status,
-                    objective: solution.objective(),
-                })
+
+                match (best_fp, init_term) {
+                    (Some((kfp, pfp)), Some((ki, kt, pit))) => {
+                        if pfp >= pit {
+                            all_selected.push(kfp);
+                            total_objective += pfp;
+                        } else {
+                            all_selected.push(ki);
+                            all_selected.push(kt);
+                            total_objective += pit;
+                        }
+                    }
+                    (Some((kfp, pfp)), None) => {
+                        all_selected.push(kfp);
+                        total_objective += pfp;
+                    }
+                    (None, Some((ki, kt, pit))) => {
+                        all_selected.push(ki);
+                        all_selected.push(kt);
+                        total_objective += pit;
+                    }
+                    (None, None) => {
+                        return Err(OptimiserError::Infeasible(format!(
+                            "No feasible assignment for track {}",
+                            idx_to_track_id[tracks_in_comp[0]]
+                        )));
+                    }
+                }
+                continue;
             }
-            SolveOutcome::Interrupted(interrupted) => Err(OptimiserError::Interrupted(format!(
-                "{:?}",
-                interrupted.termination_reason()
-            ))),
+
+            // Build local MILP for this connected component.
+            let mut global_to_local_hyp: HashMap<usize, usize> =
+                HashMap::with_capacity(hyp_indices.len());
+            let mut problem = Problem::new(OptimizationDirection::Maximize);
+            let mut local_vars = Vec::with_capacity(hyp_indices.len());
+
+            for (local_i, &global_k) in hyp_indices.iter().enumerate() {
+                global_to_local_hyp.insert(global_k, local_i);
+                local_vars.push(problem.add_binary_var(self.hypotheses[global_k].probability));
+            }
+
+            for &global_trk in tracks_in_comp {
+                // Outflow row
+                let out_terms: Vec<(microlp::Variable, f64)> = row_constraints[global_trk]
+                    .iter()
+                    .map(|(&global_k, &coeff)| (local_vars[global_to_local_hyp[&global_k]], coeff))
+                    .collect();
+                problem.add_constraint(&out_terms, ComparisonOp::Eq, 1.0);
+
+                // Inflow row
+                let in_terms: Vec<(microlp::Variable, f64)> =
+                    row_constraints[n_tracks + global_trk]
+                        .iter()
+                        .map(|(&global_k, &coeff)| {
+                            (local_vars[global_to_local_hyp[&global_k]], coeff)
+                        })
+                        .collect();
+                problem.add_constraint(&in_terms, ComparisonOp::Eq, 1.0);
+            }
+
+            let mut solve_options = SolveOptions::default();
+            if let Some(total_limit) = options.time_limit {
+                match total_limit.checked_sub(solve_start.elapsed()) {
+                    Some(rem) if !rem.is_zero() => solve_options.time_limit = Some(rem),
+                    _ => {
+                        return Err(OptimiserError::Interrupted("TimeLimit".to_string()));
+                    }
+                }
+            }
+            solve_options.node_limit = options.node_limit;
+            solve_options.mip_gap = options.mip_gap;
+
+            let outcome = problem.solve_with(solve_options).map_err(|e| match e {
+                MicroLpError::Infeasible => {
+                    OptimiserError::Infeasible("No feasible integer assignment exists".to_string())
+                }
+                MicroLpError::Unbounded => OptimiserError::Unbounded,
+                other => OptimiserError::SolverError(other.to_string()),
+            })?;
+
+            match outcome {
+                SolveOutcome::Solution(solution) => {
+                    if solution.status() == SolutionStatus::Feasible {
+                        overall_status = OptimiserStatus::Feasible;
+                    }
+                    total_objective += solution.objective();
+                    for (local_i, &v) in local_vars.iter().enumerate() {
+                        if solution.var_value(v).round() >= 1.0 {
+                            all_selected.push(hyp_indices[local_i]);
+                        }
+                    }
+                }
+                SolveOutcome::Interrupted(interrupted) => {
+                    return Err(OptimiserError::Interrupted(format!(
+                        "{:?}",
+                        interrupted.termination_reason()
+                    )));
+                }
+            }
         }
+
+        all_selected.sort_unstable();
+
+        Ok(OptimiserResult {
+            selected: all_selected,
+            status: overall_status,
+            objective: total_objective,
+        })
     }
 }
 
@@ -466,5 +632,41 @@ mod tests {
             .optimise_with_options(&OptimiserOptions::default())
             .unwrap_err();
         assert!(matches!(err, OptimiserError::NonFiniteProbability { .. }));
+    }
+
+    #[test]
+    fn test_optimiser_multi_component_decomposition() {
+        // Component A (isolated track 1): Init(-1.0) + Term(-1.0) = -2.0 beats FP(-5.0)
+        // Component B (isolated track 2): FP(-0.5) beats Init(-2.0) + Term(-2.0) = -4.0
+        // Component C (linked pair 3 -> 4): Init(3)(-1.0) + Link(3->4)(-0.2) + Term(4)(-1.0) = -2.2
+        // Expected total objective: -2.0 + -0.5 + -2.2 = -4.7
+        let mut hypotheses = Vec::new();
+        // Track 1
+        hypotheses.push(Hypothesis::new(HypothesisType::FalsePositive, 1, -5.0)); // 0
+        hypotheses.push(Hypothesis::new(HypothesisType::Init, 1, -1.0));          // 1
+        hypotheses.push(Hypothesis::new(HypothesisType::Term, 1, -1.0));          // 2
+        // Track 2
+        hypotheses.push(Hypothesis::new(HypothesisType::FalsePositive, 2, -0.5)); // 3
+        hypotheses.push(Hypothesis::new(HypothesisType::Init, 2, -2.0));          // 4
+        hypotheses.push(Hypothesis::new(HypothesisType::Term, 2, -2.0));          // 5
+        // Tracks 3 & 4
+        hypotheses.push(Hypothesis::new(HypothesisType::FalsePositive, 3, -10.0));// 6
+        hypotheses.push(Hypothesis::new(HypothesisType::Init, 3, -1.0));          // 7
+        hypotheses.push(Hypothesis::new(HypothesisType::Term, 3, -5.0));          // 8
+        hypotheses.push(Hypothesis::new(HypothesisType::FalsePositive, 4, -10.0));// 9
+        hypotheses.push(Hypothesis::new(HypothesisType::Init, 4, -5.0));          // 10
+        hypotheses.push(Hypothesis::new(HypothesisType::Term, 4, -1.0));          // 11
+        let mut link = Hypothesis::new(HypothesisType::Link, 3, -0.2);            // 12
+        link.link_id = 4;
+        hypotheses.push(link);
+
+        let opt = TrackOptimiser::new(&hypotheses);
+        let res = opt
+            .optimise_with_options(&OptimiserOptions::default())
+            .expect("Should solve multi-component problem");
+
+        assert_eq!(res.status, OptimiserStatus::Optimal);
+        assert!((res.objective - (-4.7)).abs() < 1e-6);
+        assert_eq!(res.selected, vec![1, 2, 3, 7, 11, 12]);
     }
 }

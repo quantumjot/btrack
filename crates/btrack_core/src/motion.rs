@@ -1,28 +1,36 @@
 //! Kalman filter motion model implementation.
 
-use nalgebra::{DMatrix, DVector, Vector3};
+use nalgebra::{DMatrix, DVector, SMatrix, SVector, Vector3};
 
 use crate::types::{Prediction, TrackObject};
+
+/// Internal storage for Kalman filter matrices, providing a stack-allocated fast path
+/// for the standard 6-state / 3-measurement model and a dynamic fallback for arbitrary dimensions.
+#[derive(Debug, Clone)]
+enum KalmanStorage {
+    Fixed6x3 {
+        a: SMatrix<f64, 6, 6>,
+        h: SMatrix<f64, 3, 6>,
+        p: SMatrix<f64, 6, 6>,
+        q: SMatrix<f64, 6, 6>,
+        r: SMatrix<f64, 3, 3>,
+        x_hat: SVector<f64, 6>,
+    },
+    Dynamic {
+        a: DMatrix<f64>,
+        h: DMatrix<f64>,
+        p: DMatrix<f64>,
+        q: DMatrix<f64>,
+        r: DMatrix<f64>,
+        identity: DMatrix<f64>,
+        x_hat: DVector<f64>,
+    },
+}
 
 /// Implements a discrete linear Kalman filter for object motion prediction and state tracking.
 #[derive(Debug, Clone)]
 pub struct MotionModel {
-    /// State transition matrix (states x states)
-    pub a: DMatrix<f64>,
-    /// Observation matrix (measurements x states)
-    pub h: DMatrix<f64>,
-    /// State covariance matrix (states x states)
-    pub p: DMatrix<f64>,
-    /// Process noise covariance (states x states)
-    pub q: DMatrix<f64>,
-    /// Measurement noise covariance (measurements x measurements)
-    pub r: DMatrix<f64>,
-
-    /// Identity matrix (states x states)
-    identity: DMatrix<f64>,
-
-    /// State estimates
-    pub x_hat: DVector<f64>,
+    storage: KalmanStorage,
 
     /// Number of state variables and measurements
     pub states: usize,
@@ -58,17 +66,31 @@ impl MotionModel {
         assert_eq!(r.nrows(), measurements);
         assert_eq!(r.ncols(), measurements);
 
-        let identity = DMatrix::identity(states, states);
-        let x_hat = DVector::zeros(states);
+        let storage = if states == 6 && measurements == 3 {
+            KalmanStorage::Fixed6x3 {
+                a: SMatrix::<f64, 6, 6>::from_iterator(a.iter().copied()),
+                h: SMatrix::<f64, 3, 6>::from_iterator(h.iter().copied()),
+                p: SMatrix::<f64, 6, 6>::from_iterator(p.iter().copied()),
+                q: SMatrix::<f64, 6, 6>::from_iterator(q.iter().copied()),
+                r: SMatrix::<f64, 3, 3>::from_iterator(r.iter().copied()),
+                x_hat: SVector::<f64, 6>::zeros(),
+            }
+        } else {
+            let identity = DMatrix::identity(states, states);
+            let x_hat = DVector::zeros(states);
+            KalmanStorage::Dynamic {
+                a,
+                h,
+                p,
+                q,
+                r,
+                identity,
+                x_hat,
+            }
+        };
 
         Self {
-            a,
-            h,
-            p,
-            q,
-            r,
-            identity,
-            x_hat,
+            storage,
             states,
             measurements,
             motion_vector: Vector3::zeros(),
@@ -82,69 +104,144 @@ impl MotionModel {
 
     /// Sets the initial state position from an observation.
     pub fn setup(&mut self, obj: &TrackObject) {
-        if self.states >= 3 {
-            self.x_hat[0] = obj.x;
-            self.x_hat[1] = obj.y;
-            self.x_hat[2] = obj.z;
-        }
-    }
-
-    /// Returns the current state prediction and covariance.
-    pub fn predict(&self) -> Prediction {
-        Prediction::new(self.x_hat.clone(), self.p.clone())
-    }
-
-    /// Runs a Kalman filter update with a new observation (or dummy observation).
-    pub fn update(&mut self, obj: &TrackObject) {
-        // 1. Time update (predict step)
-        let mut x_hat_new = &self.a * &self.x_hat;
-        self.p = &self.a * &self.p * self.a.transpose() + &self.q;
-
-        // If this is a dummy object (no new measurement), advance state estimate without observation update
-        if obj.dummy {
-            self.x_hat = x_hat_new;
-            return;
-        }
-
-        // 2. Measurement update
-        let h_trans = self.h.transpose();
-        let s = &self.h * &self.p * &h_trans + &self.r;
-
-        let s_inv = match s.try_inverse() {
-            Some(inv) => inv,
-            None => {
-                // Fallback in case innovation covariance is singular: do pseudo-inverse or keep prior
-                self.x_hat = x_hat_new;
-                return;
+        match &mut self.storage {
+            KalmanStorage::Fixed6x3 { x_hat, .. } => {
+                x_hat[0] = obj.x;
+                x_hat[1] = obj.y;
+                x_hat[2] = obj.z;
             }
-        };
+            KalmanStorage::Dynamic { x_hat, .. } => {
+                if self.states >= 3 {
+                    x_hat[0] = obj.x;
+                    x_hat[1] = obj.y;
+                    x_hat[2] = obj.z;
+                } else {
+                    if self.states > 0 {
+                        x_hat[0] = obj.x;
+                    }
+                    if self.states > 1 {
+                        x_hat[1] = obj.y;
+                    }
+                }
+            }
+        }
+    }
 
-        let k = &self.p * &h_trans * s_inv;
-        let mut z = DVector::zeros(self.measurements);
-        if self.measurements > 0 {
-            z[0] = obj.x;
+    /// Returns the current state estimate and covariance.
+    pub fn predict(&self) -> Prediction {
+        match &self.storage {
+            KalmanStorage::Fixed6x3 { x_hat, p, .. } => Prediction::new(
+                DVector::from_column_slice(x_hat.as_slice()),
+                DMatrix::from_column_slice(6, 6, p.as_slice()),
+            ),
+            KalmanStorage::Dynamic { x_hat, p, .. } => Prediction::new(x_hat.clone(), p.clone()),
         }
-        if self.measurements > 1 {
-            z[1] = obj.y;
-        }
-        if self.measurements > 2 {
-            z[2] = obj.z;
-        }
-        let innovation = z - &self.h * &x_hat_new;
-        x_hat_new = &x_hat_new + &k * innovation;
+    }
 
-        // Update motion vector (displacement in position)
-        if self.states >= 3 {
-            self.motion_vector = Vector3::new(
-                x_hat_new[0] - self.x_hat[0],
-                x_hat_new[1] - self.x_hat[1],
-                x_hat_new[2] - self.x_hat[2],
-            );
-        }
+    /// Runs a Kalman filter update with a new observation (or dummy observation),
+    /// using the numerically stable Joseph form for the covariance update.
+    pub fn update(&mut self, obj: &TrackObject) {
+        match &mut self.storage {
+            KalmanStorage::Fixed6x3 {
+                a,
+                h,
+                p,
+                q,
+                r,
+                x_hat,
+            } => {
+                // 1. Time update (predict step)
+                let x_hat_pred = *a * *x_hat;
+                let p_pred = *a * *p * a.transpose() + *q;
 
-        // Update error covariance P = (I - K * H) * P
-        self.p = (&self.identity - &k * &self.h) * &self.p;
-        self.x_hat = x_hat_new;
+                if obj.dummy {
+                    *x_hat = x_hat_pred;
+                    *p = p_pred;
+                    return;
+                }
+
+                // 2. Measurement update
+                let h_trans = h.transpose();
+                let s = *h * p_pred * h_trans + *r;
+                let Some(s_inv) = s.try_inverse() else {
+                    *x_hat = x_hat_pred;
+                    *p = p_pred;
+                    return;
+                };
+
+                let k = p_pred * h_trans * s_inv;
+                let z = Vector3::new(obj.x, obj.y, obj.z);
+                let innovation = z - *h * x_hat_pred;
+                let x_hat_new = x_hat_pred + k * innovation;
+
+                self.motion_vector = Vector3::new(
+                    x_hat_new[0] - x_hat[0],
+                    x_hat_new[1] - x_hat[1],
+                    x_hat_new[2] - x_hat[2],
+                );
+
+                // Joseph form: P = (I - K H) P (I - K H)^T + K R K^T
+                let i_kh = SMatrix::<f64, 6, 6>::identity() - k * *h;
+                *p = i_kh * p_pred * i_kh.transpose() + k * *r * k.transpose();
+                *x_hat = x_hat_new;
+            }
+            KalmanStorage::Dynamic {
+                a,
+                h,
+                p,
+                q,
+                r,
+                identity,
+                x_hat,
+            } => {
+                // 1. Time update (predict step)
+                let x_hat_pred = &*a * &*x_hat;
+                let p_pred = &*a * &*p * a.transpose() + &*q;
+
+                if obj.dummy {
+                    *x_hat = x_hat_pred;
+                    *p = p_pred;
+                    return;
+                }
+
+                // 2. Measurement update
+                let h_trans = h.transpose();
+                let s = &*h * &p_pred * &h_trans + &*r;
+
+                let Some(s_inv) = s.try_inverse() else {
+                    *x_hat = x_hat_pred;
+                    *p = p_pred;
+                    return;
+                };
+
+                let k = &p_pred * &h_trans * s_inv;
+                let mut z = DVector::zeros(self.measurements);
+                if self.measurements > 0 {
+                    z[0] = obj.x;
+                }
+                if self.measurements > 1 {
+                    z[1] = obj.y;
+                }
+                if self.measurements > 2 {
+                    z[2] = obj.z;
+                }
+                let innovation = z - &*h * &x_hat_pred;
+                let x_hat_new = &x_hat_pred + &k * innovation;
+
+                if self.states >= 3 {
+                    self.motion_vector = Vector3::new(
+                        x_hat_new[0] - x_hat[0],
+                        x_hat_new[1] - x_hat[1],
+                        x_hat_new[2] - x_hat[2],
+                    );
+                }
+
+                // Joseph form: P = (I - K H) P (I - K H)^T + K R K^T
+                let i_kh = &*identity - &k * &*h;
+                *p = &i_kh * &p_pred * i_kh.transpose() + &k * &*r * k.transpose();
+                *x_hat = x_hat_new;
+            }
+        }
     }
 }
 
@@ -168,7 +265,72 @@ mod tests {
         let obj1 = TrackObject::new(2, 1.05, 0.0, 0.0, 1);
         model.update(&obj1);
 
-        assert!((model.x_hat[0] - 1.05).abs() < 0.2);
-        assert!(model.x_hat[1] > 0.0); // positive velocity estimated
+        let pred = model.predict();
+        assert!((pred.mu[0] - 1.05).abs() < 0.2);
+        assert!(pred.mu[1] > 0.0); // positive velocity estimated
+        // Covariance must remain symmetric under Joseph form
+        assert!((pred.covar[(0, 1)] - pred.covar[(1, 0)]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_fixed6x3_matches_dynamic_and_stays_symmetric() {
+        let mut a = DMatrix::identity(6, 6);
+        a[(0, 3)] = 1.0;
+        a[(1, 4)] = 1.0;
+        a[(2, 5)] = 1.0;
+
+        let mut h = DMatrix::zeros(3, 6);
+        h[(0, 0)] = 1.0;
+        h[(1, 1)] = 1.0;
+        h[(2, 2)] = 1.0;
+
+        let p = DMatrix::identity(6, 6) * 10.0;
+        let r = DMatrix::identity(3, 3) * 0.2;
+        let q = DMatrix::identity(6, 6) * 0.1;
+
+        let mut fixed = MotionModel::new(a.clone(), h.clone(), p.clone(), r.clone(), q.clone());
+        let mut dynamic = MotionModel {
+            storage: KalmanStorage::Dynamic {
+                a,
+                h,
+                p,
+                q,
+                r,
+                identity: DMatrix::identity(6, 6),
+                x_hat: DVector::zeros(6),
+            },
+            states: 6,
+            measurements: 3,
+            motion_vector: Vector3::zeros(),
+            initialised: true,
+            dt: 1.0,
+            accuracy: 2.0,
+            max_lost: 5,
+            prob_not_assign: 0.01,
+        };
+
+        let objs = [
+            TrackObject::new(0, 1.0, 2.0, 3.0, 0),
+            TrackObject::new(1, 2.5, 2.1, 3.0, 1),
+            TrackObject::new(2, 4.1, 2.3, 3.1, 2),
+        ];
+
+        fixed.setup(&objs[0]);
+        dynamic.setup(&objs[0]);
+        for obj in &objs[1..] {
+            fixed.update(obj);
+            dynamic.update(obj);
+        }
+
+        let pf = fixed.predict();
+        let pd = dynamic.predict();
+        for i in 0..6 {
+            assert!((pf.mu[i] - pd.mu[i]).abs() < 1e-12);
+            for j in 0..6 {
+                assert!((pf.covar[(i, j)] - pd.covar[(i, j)]).abs() < 1e-12);
+                assert!((pf.covar[(i, j)] - pf.covar[(j, i)]).abs() < 1e-12);
+            }
+        }
+        assert!((fixed.motion_vector - dynamic.motion_vector).norm() < 1e-12);
     }
 }

@@ -92,6 +92,8 @@ class MotionModel(BaseModel):
     @field_validator("A", "H", "P", "R", "G", "Q", mode="before")
     @classmethod
     def parse_arrays(cls, v):
+        if v is None:
+            return None
         if isinstance(v, dict):
             m = v.get("matrix", None)
             s = v.get("sigma", 1.0)
@@ -135,6 +137,8 @@ class MotionModel(BaseModel):
     @field_validator("G")
     @classmethod
     def reshape_G(cls, g, info):
+        if g is None:
+            return None
         values = info.data
         shape = (1, values["states"])
         return np.reshape(g, shape)
@@ -142,6 +146,8 @@ class MotionModel(BaseModel):
     @field_validator("Q")
     @classmethod
     def reshape_Q(cls, q, info):
+        if q is None:
+            return None
         values = info.data
         shape = (values["states"], values["states"])
         q = np.reshape(q, shape)

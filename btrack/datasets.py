@@ -2,6 +2,7 @@ from .btypes import PyTrackObject, Tracklet
 from .io import HDF5FileHandler, import_CSV
 
 import os
+from pathlib import Path
 
 import pooch
 from numpy import typing as npt
@@ -30,9 +31,9 @@ POOCH = pooch.create(
 POOCH.load_registry(_remote_registry())
 
 
-def cell_config() -> os.PathLike:
-    """Return the file path to the example `cell_config`."""
-    return POOCH.fetch("examples/cell_config.json")
+def cell_config() -> str:
+    """Return the file path to the default bundled `cell_config.json`."""
+    return str(Path(__file__).resolve().parent / "configs" / "cell_config.json")
 
 
 def particle_config() -> os.PathLike:

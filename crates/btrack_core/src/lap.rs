@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 pub struct LapEdge {
     pub track: usize,
     pub obs: usize,
+    pub obs_pos: [f64; 3],
     pub delta_cost: f64,
 }
 
@@ -92,14 +93,21 @@ pub fn solve_partial_lap(n_tracks: usize, n_obs: usize, edges: &[LapEdge]) -> Ve
         let n_c = local_obs.len();
 
         // Fast path: 1 track choosing among multiple observations -> pick minimum delta_cost
+        // Break exact floating-point ties deterministically by permutation-invariant coordinates.
         if n_r == 1 {
             let best = c_edges
                 .iter()
                 .min_by(|a, b| {
-                    a.delta_cost
-                        .partial_cmp(&b.delta_cost)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.obs.cmp(&b.obs))
+                    if (a.delta_cost - b.delta_cost).abs() <= 1e-12 {
+                        a.obs_pos[0]
+                            .total_cmp(&b.obs_pos[0])
+                            .then_with(|| a.obs_pos[1].total_cmp(&b.obs_pos[1]))
+                            .then_with(|| a.obs_pos[2].total_cmp(&b.obs_pos[2]))
+                    } else {
+                        a.delta_cost
+                            .partial_cmp(&b.delta_cost)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    }
                 })
                 .unwrap();
             assignment[best.track] = Some(best.obs);
@@ -245,14 +253,10 @@ mod tests {
 
     #[test]
     fn test_lap_resolves_conflict_with_second_best_fallback() {
-        // Track 0 prefers O0 (-5.0) slightly over O1 (-4.0).
-        // Track 1 strongly prefers O0 (-6.0) and has no favorable match to O1.
-        // Greedy argmax would assign T1->O0 and leave T0 lost (-6.0).
-        // Optimal LAP assigns T1->O0 and T0->O1 (-10.0).
         let edges = vec![
-            LapEdge { track: 0, obs: 0, delta_cost: -5.0 },
-            LapEdge { track: 0, obs: 1, delta_cost: -4.0 },
-            LapEdge { track: 1, obs: 0, delta_cost: -6.0 },
+            LapEdge { track: 0, obs: 0, obs_pos: [0.0; 3], delta_cost: -5.0 },
+            LapEdge { track: 0, obs: 1, obs_pos: [1.0, 0.0, 0.0], delta_cost: -4.0 },
+            LapEdge { track: 1, obs: 0, obs_pos: [0.0; 3], delta_cost: -6.0 },
         ];
 
         let res = solve_partial_lap(2, 2, &edges);
@@ -261,11 +265,9 @@ mod tests {
 
     #[test]
     fn test_lap_leaves_unfavorable_tracks_lost() {
-        // Track 0 has only non-negative delta_cost (worse than lost) -> must stay None
-        // Track 1 has a favorable match to O0
         let edges = vec![
-            LapEdge { track: 0, obs: 0, delta_cost: 0.5 },
-            LapEdge { track: 1, obs: 0, delta_cost: -2.0 },
+            LapEdge { track: 0, obs: 0, obs_pos: [0.0; 3], delta_cost: 0.5 },
+            LapEdge { track: 1, obs: 0, obs_pos: [0.0; 3], delta_cost: -2.0 },
         ];
 
         let res = solve_partial_lap(2, 1, &edges);
@@ -274,10 +276,9 @@ mod tests {
 
     #[test]
     fn test_lap_partial_matching_leaves_weaker_competitor_lost() {
-        // Two tracks compete for a single observation O0: T1 (-3.0) beats T0 (-1.0), T0 is lost.
         let edges = vec![
-            LapEdge { track: 0, obs: 0, delta_cost: -1.0 },
-            LapEdge { track: 1, obs: 0, delta_cost: -3.0 },
+            LapEdge { track: 0, obs: 0, obs_pos: [0.0; 3], delta_cost: -1.0 },
+            LapEdge { track: 1, obs: 0, obs_pos: [0.0; 3], delta_cost: -3.0 },
         ];
 
         let res = solve_partial_lap(2, 1, &edges);
@@ -286,19 +287,13 @@ mod tests {
 
     #[test]
     fn test_lap_3x3_global_optimum() {
-        // Classic assignment where greedy fails:
-        // T0: O0(-10), O1(-9)
-        // T1: O0(-9),  O1(-1), O2(-1)
-        // T2: O2(-5)
-        // Optimal: T0->O1 (-9), T1->O0 (-9), T2->O2 (-5) = -23
-        // (Greedy would pick T0->O0 (-10), T1->O1 (-1), T2->O2 (-5) = -16)
         let edges = vec![
-            LapEdge { track: 0, obs: 0, delta_cost: -10.0 },
-            LapEdge { track: 0, obs: 1, delta_cost: -9.0 },
-            LapEdge { track: 1, obs: 0, delta_cost: -9.0 },
-            LapEdge { track: 1, obs: 1, delta_cost: -1.0 },
-            LapEdge { track: 1, obs: 2, delta_cost: -1.0 },
-            LapEdge { track: 2, obs: 2, delta_cost: -5.0 },
+            LapEdge { track: 0, obs: 0, obs_pos: [0.0; 3], delta_cost: -10.0 },
+            LapEdge { track: 0, obs: 1, obs_pos: [1.0, 0.0, 0.0], delta_cost: -9.0 },
+            LapEdge { track: 1, obs: 0, obs_pos: [0.0; 3], delta_cost: -9.0 },
+            LapEdge { track: 1, obs: 1, obs_pos: [1.0, 0.0, 0.0], delta_cost: -1.0 },
+            LapEdge { track: 1, obs: 2, obs_pos: [2.0, 0.0, 0.0], delta_cost: -1.0 },
+            LapEdge { track: 2, obs: 2, obs_pos: [2.0, 0.0, 0.0], delta_cost: -5.0 },
         ];
 
         let res = solve_partial_lap(3, 3, &edges);

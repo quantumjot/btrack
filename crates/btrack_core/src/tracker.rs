@@ -558,6 +558,7 @@ impl BayesianTracker {
                         edges.push(LapEdge {
                             track: col,
                             obs: row,
+                            obs_pos: [obj.x, obj.y, obj.z],
                             delta_cost: -(p_obs / p_lost).ln(),
                         });
                         if p_obs > best_prob {

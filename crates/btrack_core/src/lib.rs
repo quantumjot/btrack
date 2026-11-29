@@ -5,6 +5,7 @@ pub mod motion;
 pub mod bayes;
 pub mod pdf;
 pub mod hyperbin;
+pub mod lap;
 pub mod tracklet;
 pub mod manager;
 pub mod tracker;

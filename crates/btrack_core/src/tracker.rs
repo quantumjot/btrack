@@ -1,10 +1,11 @@
 //! Bayesian multi-object tracking engine.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 use nalgebra::DMatrix;
 
 use crate::hyperbin::ObjectBin;
+use crate::lap::{solve_partial_lap, LapEdge};
 use crate::manager::TrackManager;
 use crate::motion::MotionModel;
 use crate::pdf::{
@@ -511,103 +512,74 @@ impl BayesianTracker {
         }
     }
 
-    /// Associates tracks with observations based on belief scores and distance thresholds.
+    /// Associates tracks with observations via optimal 1-to-1 Linear Assignment (LAP)
+    /// over negative log-likelihood ratios, with explicit per-track lost options.
     fn link(&mut self, belief: &DMatrix<f64>, new_objects: &[TrackObject]) {
+        let n_active = self.active_indices.len();
         let n_obs = new_objects.len();
-        let mut unassigned_tracks: HashSet<usize> = self.active_indices.iter().copied().collect();
 
-        // candidate_map: object_idx -> Vec<(trk_idx, prob)>
-        let mut candidate_map: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
+        let mut edges: Vec<LapEdge> = Vec::with_capacity(n_active * 2);
+        let mut top_choice_counts: HashMap<usize, usize> = HashMap::new();
 
         for (col, &trk_idx) in self.active_indices.iter().enumerate() {
-            let mut best_row = n_obs;
-            let mut max_prob = -1.0;
+            let p_lost = belief[(n_obs, col)].max(1e-300);
+            let trk_pos = self.manager.tracks[trk_idx].position();
 
-            for row in 0..=n_obs {
-                let p = belief[(row, col)];
-                if p > max_prob {
-                    max_prob = p;
-                    best_row = row;
+            let mut best_obs: Option<usize> = None;
+            let mut best_prob = p_lost;
+
+            for (row, obj) in new_objects.iter().enumerate() {
+                let p_obs = belief[(row, col)];
+                if p_obs > p_lost {
+                    let dist = (trk_pos - obj.position()).norm();
+                    if dist <= self.config.max_search_radius {
+                        edges.push(LapEdge {
+                            track: col,
+                            obs: row,
+                            delta_cost: -(p_obs / p_lost).ln(),
+                        });
+                        if p_obs > best_prob {
+                            best_prob = p_obs;
+                            best_obs = Some(row);
+                        }
+                    }
                 }
             }
 
-            if best_row < n_obs {
-                candidate_map.entry(best_row).or_default().push((trk_idx, max_prob));
+            if let Some(obs_idx) = best_obs {
+                *top_choice_counts.entry(obs_idx).or_insert(0) += 1;
+            }
+        }
+
+        self.statistics.n_conflicts += top_choice_counts.values().filter(|&&c| c > 1).count();
+
+        let assignment = solve_partial_lap(n_active, n_obs, &edges);
+        let mut matched_obs = vec![false; n_obs];
+
+        for (col, &trk_idx) in self.active_indices.iter().enumerate() {
+            if let Some(obj_idx) = assignment[col] {
+                self.manager.tracks[trk_idx]
+                    .append(new_objects[obj_idx].clone(), self.config.use_motion_features);
+                matched_obs[obj_idx] = true;
+                self.statistics.p_link = belief[(obj_idx, col)] as f32;
             } else {
-                // Lost hypothesis won
                 self.manager.tracks[trk_idx].append_dummy(self.config.use_motion_features);
-                unassigned_tracks.remove(&trk_idx);
                 self.statistics.n_lost += 1;
-                self.statistics.p_lost = max_prob as f32;
+                self.statistics.p_lost = belief[(n_obs, col)] as f32;
             }
         }
 
-        // Resolve correspondences per observation
+        // Unmatched observations initialize new tracklets
         for (obj_idx, obj) in new_objects.iter().enumerate() {
-            let links = candidate_map.get(&obj_idx);
-
-            match links {
-                None => {
-                    // No tracks proposed this object -> start a new tracklet!
-                    let new_trk = Tracklet::new(
-                        self.next_track_id(),
-                        obj.clone(),
-                        self.config.max_lost,
-                        self.motion_model.clone(),
-                    );
-                    self.manager.push_track(new_trk);
-                }
-                Some(candidates) => {
-                    if candidates.len() > 1 {
-                        self.statistics.n_conflicts += 1;
-                    }
-
-                    // Resolve conflict if multiple tracks linked to this object
-                    let mut best_trk_idx = None;
-                    let mut best_prob = -1.0;
-
-                    for &(t_idx, prob) in candidates {
-                        if prob > best_prob && unassigned_tracks.contains(&t_idx) {
-                            best_prob = prob;
-                            best_trk_idx = Some(t_idx);
-                        }
-                    }
-
-                    if let Some(trk_idx) = best_trk_idx {
-                        let trk = &self.manager.tracks[trk_idx];
-                        let dist = (trk.position() - obj.position()).norm();
-
-                        if dist <= self.config.max_search_radius {
-                            self.manager.tracks[trk_idx].append(obj.clone(), self.config.use_motion_features);
-                            unassigned_tracks.remove(&trk_idx);
-                            self.statistics.p_link = best_prob as f32;
-                        } else {
-                            // Exceeded max_search_radius: do not drop the observation; start a new tracklet
-                            let new_trk = Tracklet::new(
-                                self.next_track_id(),
-                                obj.clone(),
-                                self.config.max_lost,
-                                self.motion_model.clone(),
-                            );
-                            self.manager.push_track(new_trk);
-                        }
-                    } else {
-                        // All candidates were already assigned elsewhere -> start new tracklet
-                        let new_trk = Tracklet::new(
-                            self.next_track_id(),
-                            obj.clone(),
-                            self.config.max_lost,
-                            self.motion_model.clone(),
-                        );
-                        self.manager.push_track(new_trk);
-                    }
-                }
+            if !matched_obs[obj_idx] {
+                let new_trk = Tracklet::new(
+                    self.next_track_id(),
+                    obj.clone(),
+                    self.config.max_lost,
+                    self.motion_model.clone(),
+                );
+                self.manager.push_track(new_trk);
             }
-        }
-
-        // Remaining active tracks that weren't assigned get dummy points
-        for trk_idx in unassigned_tracks {
-            self.manager.tracks[trk_idx].append_dummy(self.config.use_motion_features);
         }
     }
 
@@ -801,7 +773,7 @@ mod tests {
         let info = tracker.track_all().expect("Tracking should succeed");
 
         assert_eq!(info.n_tracks, 2, "Rejected observation must start a new tracklet instead of being dropped");
-        let all_ids: HashSet<i64> = tracker
+        let all_ids: std::collections::HashSet<i64> = tracker
             .manager
             .tracks
             .iter()
@@ -825,5 +797,35 @@ mod tests {
         let info = tracker.track_all().expect("Tracking should succeed");
 
         assert_eq!(info.n_tracks, 2, "Prometaphase -> Anaphase should not link directly");
+    }
+
+    #[test]
+    fn test_lap_conflict_resolution_prevents_fragmentation() {
+        let mm = test_motion_model();
+        let mut tracker = BayesianTracker::new(mm, TrackerConfig::default());
+
+        // Frame 0: T1 at x=0, T2 at x=6
+        // Frame 1: O1 at x=1 (closest to T1, also closest to T2? Wait: dist(T1,O1)=1, dist(T2,O1)=5)
+        // Make both T1 and T2 closest to O1 (at x=3.5):
+        //   T1 at x=0.0, T2 at x=5.0
+        //   O1 at x=3.0 (dist to T1 = 3.0, dist to T2 = 2.0 -> closest for BOTH T1 and T2!)
+        //   O2 at x=-3.5 (dist to T1 = 3.5 -> second-best for T1; dist to T2 = 8.5 -> far from T2)
+        // Greedy argmax would link T2->O1, leave T1 lost, and start a 3rd tracklet for O2!
+        // Optimal LAP links T2->O1 and falls back T1->O2 -> 2 clean tracks, 0 fragmentation!
+        let objs = vec![
+            TrackObject::new(1, 0.0, 0.0, 0.0, 0),
+            TrackObject::new(2, 5.0, 0.0, 0.0, 0),
+            TrackObject::new(3, 3.0, 0.0, 0.0, 1),
+            TrackObject::new(4, -3.5, 0.0, 0.0, 1),
+        ];
+
+        tracker.append(objs);
+        let info = tracker.track_all().expect("Tracking should succeed");
+
+        assert_eq!(info.n_tracks, 2, "LAP should resolve conflict without creating a 3rd fragment");
+        assert_eq!(tracker.manager.tracks[0].length(), 2);
+        assert_eq!(tracker.manager.tracks[1].length(), 2);
+        assert_eq!(tracker.manager.tracks[0].track[1].id, 4);
+        assert_eq!(tracker.manager.tracks[1].track[1].id, 3);
     }
 }

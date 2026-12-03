@@ -65,3 +65,5 @@ sdist
 target
 user_config.json
 var
+benchmarks/ctc_data/
+benchmark_results/

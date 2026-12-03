@@ -4,3 +4,4 @@ prune docs
 prune tests
 prune models
 prune examples
+prune benchmarks

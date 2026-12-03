@@ -320,10 +320,7 @@ impl<'a> HypothesisEngine<'a> {
         } else {
             let n_apop_c0 = self.count_apoptosis(c0);
             let n_apop_c1 = self.count_apoptosis(c1);
-            let weight =
-                5.0 + 10.0 * self.p_dead(c0, n_apop_c0) + 10.0 * self.p_dead(c1, n_apop_c1);
-            return (-weight / (2.0 * self.params.lambda_branch) - dist_penalty - time_penalty).exp()
-                * daughter_visual;
+            5.0 + 10.0 * self.p_dead(c0, n_apop_c0) + 10.0 * self.p_dead(c1, n_apop_c1)
         };
 
         let daughter_angle = 1.0 - ((1.0 - statrs::function::erf::erf(dot_product * 3.0)) / 2.0);
@@ -337,6 +334,11 @@ impl<'a> HypothesisEngine<'a> {
         // Split any tracklets containing internal forbidden mitotic transitions or severe
         // visual feature inversions so the global MILP can resolve them.
         manager.split_ambiguous_tracks();
+        // Also split tracklets at symmetric opposing-daughter geometries so Stage 2 can
+        // evaluate P_branch when Stage 1 greedily linked mother -> one daughter.
+        if self.hypothesis_allowed(HypothesisType::Branch) {
+            manager.split_geometric_divisions(self.params.dist_thresh);
+        }
 
         let mut hypotheses = Vec::with_capacity(manager.num_tracks() * 5);
         if manager.num_tracks() == 0 {
@@ -541,30 +543,32 @@ mod tests {
     }
 
     #[test]
-    fn test_p_branch_non_mitotic_early_return() {
+    fn test_p_branch_non_mitotic_angular_and_distance_scoring() {
         let mm = dummy_motion_model();
         let parent = Tracklet::new(1, TrackObject::new(1, 50.0, 50.0, 0.0, 0), 5, mm.clone());
         // Daughters on exact opposite sides (dot_product = -1.0 -> daughter_angle ~ 0.0)
         let c0 = Tracklet::new(2, TrackObject::new(2, 40.0, 50.0, 0.0, 1), 5, mm.clone());
-        let c1 = Tracklet::new(3, TrackObject::new(3, 60.0, 50.0, 0.0, 1), 5, mm);
+        let c1 = Tracklet::new(3, TrackObject::new(3, 60.0, 50.0, 0.0, 1), 5, mm.clone());
+        // Daughters on same side at identical radial distance (dot_product = +1.0)
+        let c0_same = Tracklet::new(6, TrackObject::new(6, 60.0, 50.0, 0.0, 1), 5, mm.clone());
+        let c1_same = Tracklet::new(7, TrackObject::new(7, 60.0, 50.0, 0.0, 1), 5, mm);
 
         let vol = ImagingVolume::new((0.0, 100.0), (0.0, 100.0), (0.0, 0.0));
         let params = HypothesisParams::default();
-        let engine = HypothesisEngine::new(params.clone(), &vol, (0, 10));
+        let engine = HypothesisEngine::new(params, &vol, (0, 10));
 
-        let p = engine.p_branch(&parent, &c0, &c1);
-        // mean_dist = 10.0, dt = 1 for both daughters -> dist_penalty = 10.0 / lambda_branch, time_penalty = 0.0
-        let expected = (-5.0 / (2.0 * params.lambda_branch) - 10.0 / params.lambda_branch).exp();
+        let p_opp = engine.p_branch(&parent, &c0, &c1);
+        let p_same = engine.p_branch(&parent, &c0_same, &c1_same);
         assert!(
-            (p - expected).abs() < 1e-12,
-            "Non-mitotic branch should not multiply by daughter_angle: got {p}, expected {expected}"
+            p_opp > p_same,
+            "Opposing daughters should score strictly higher than same-side daughters: opp={p_opp}, same={p_same}"
         );
 
         // Closer daughters should score strictly higher than distant daughters at the same angle
         let c0_near = Tracklet::new(4, TrackObject::new(4, 48.0, 50.0, 0.0, 1), 5, dummy_motion_model());
         let c1_near = Tracklet::new(5, TrackObject::new(5, 52.0, 50.0, 0.0, 1), 5, dummy_motion_model());
         let p_near = engine.p_branch(&parent, &c0_near, &c1_near);
-        assert!(p_near > p, "Closer daughters should receive higher branch probability");
+        assert!(p_near > p_opp, "Closer daughters should receive higher branch probability");
     }
 
     #[test]

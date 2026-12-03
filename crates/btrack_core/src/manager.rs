@@ -285,6 +285,181 @@ impl TrackManager {
         total_splits
     }
 
+    /// Splits tracklets at likely mitotic events where Stage 1 Kalman linking greedily
+    /// continued a mother track onto one daughter while the second daughter started a new
+    /// tracklet nearby.
+    ///
+    /// Uses the same opposing-daughter / midpoint geometry as `p_branch`:
+    /// for each new tracklet $D_2$ (with at least 2 real observations) starting at frame $t$,
+    /// searches for the best existing tracklet $M$ stepping $(t-1 \to t)$ where $d_1 = M_t$
+    /// and $d_2 = D_{2,t}$ lie on opposite sides of $m = M_{t-1}$ within `dist_thresh`.
+    ///
+    /// Splitting does not force a division: it simply exposes `P_branch(M_pre -> D_1, D_2)`
+    /// alongside `P_link(M_pre -> D_1) + P_init(D_2)` so the global MILP can decide.
+    pub fn split_geometric_divisions(&mut self, dist_thresh: f64) -> usize {
+        if dist_thresh <= 0.0 || self.tracks.len() < 2 {
+            return 0;
+        }
+
+        // Index all consecutive real (t-1 -> t) transitions by frame t:
+        // frame_steps[t] = Vec<(trk_idx, prev_obs_idx, curr_obs_idx)>
+        let mut frame_steps: HashMap<usize, Vec<(usize, usize, usize)>> = HashMap::new();
+        for (trk_idx, trk) in self.tracks.iter().enumerate() {
+            let mut prev_real: Option<(usize, usize)> = None;
+            for (i, obj) in trk.track.iter().enumerate() {
+                if obj.dummy {
+                    continue;
+                }
+                if let Some((prev_i, prev_t)) = prev_real {
+                    if obj.t == prev_t + 1 {
+                        frame_steps.entry(obj.t).or_default().push((trk_idx, prev_i, i));
+                    }
+                }
+                prev_real = Some((i, obj.t));
+            }
+        }
+
+        // For each qualifying new tracklet D2, find at most one best mother track M to split.
+        let mut splits_by_trk: HashMap<usize, Vec<usize>> = HashMap::new();
+
+        for (d2_idx, d2_trk) in self.tracks.iter().enumerate() {
+            let mut real_count = 0usize;
+            let mut first_real_obj = None;
+            for obj in &d2_trk.track {
+                if !obj.dummy {
+                    if first_real_obj.is_none() {
+                        first_real_obj = Some(obj);
+                    }
+                    real_count += 1;
+                    if real_count >= 2 {
+                        break;
+                    }
+                }
+            }
+            // Ignore 1-frame noise specks
+            if real_count < 2 {
+                continue;
+            }
+            let d2_obj = match first_real_obj {
+                Some(o) if o.t > 0 => o,
+                _ => continue,
+            };
+
+            let Some(candidates) = frame_steps.get(&d2_obj.t) else {
+                continue;
+            };
+
+            let p2 = d2_obj.position();
+            let mut best: Option<(f64, usize, usize)> = None; // (score, m_trk_idx, curr_i)
+
+            for &(m_idx, prev_i, curr_i) in candidates {
+                if m_idx == d2_idx {
+                    continue;
+                }
+                let m_pos = self.tracks[m_idx].track[prev_i].position();
+                let d1_pos = self.tracks[m_idx].track[curr_i].position();
+
+                let v1 = d1_pos - m_pos;
+                let v2 = p2 - m_pos;
+                let r1 = v1.norm();
+                let r2 = v2.norm();
+
+                if r1 <= 1.0 || r2 <= 1.0 || r1 > dist_thresh || r2 > dist_thresh {
+                    continue;
+                }
+
+                let r_max = r1.max(r2);
+                let r_min = r1.min(r2);
+                if r_max > 3.5 * r_min {
+                    continue;
+                }
+
+                let cos_theta = v1.dot(&v2) / (r1 * r2);
+                if cos_theta >= -0.35 {
+                    continue;
+                }
+
+                let mid_dist = (0.5 * (d1_pos + p2) - m_pos).norm();
+                if mid_dist >= 0.65 * r_max {
+                    continue;
+                }
+
+                let score = mid_dist / dist_thresh + 0.5 * (1.0 + cos_theta);
+                if best.map_or(true, |(best_score, _, _)| score < best_score) {
+                    best = Some((score, m_idx, curr_i));
+                }
+            }
+
+            if let Some((_, m_idx, curr_i)) = best {
+                splits_by_trk.entry(m_idx).or_default().push(curr_i);
+            }
+        }
+
+        if splits_by_trk.is_empty() {
+            return 0;
+        }
+
+        let mut max_id = self.tracks.iter().map(|t| t.id).max().unwrap_or(0);
+        let mut new_tracks: Vec<Tracklet> = Vec::with_capacity(self.tracks.len() + splits_by_trk.len());
+        let mut total_splits = 0usize;
+
+        for (trk_idx, trk) in self.tracks.drain(..).enumerate() {
+            let Some(mut split_points) = splits_by_trk.remove(&trk_idx) else {
+                new_tracks.push(trk);
+                continue;
+            };
+            split_points.sort_unstable();
+            split_points.dedup();
+            if split_points.is_empty() {
+                new_tracks.push(trk);
+                continue;
+            }
+
+            total_splits += split_points.len();
+            let base_mm = trk.motion_model.clone();
+            let max_lost = trk.max_lost;
+            let orig_id = trk.id;
+            let objects = trk.track;
+
+            let mut start = 0usize;
+            split_points.push(objects.len());
+
+            for (seg_idx, end) in split_points.into_iter().enumerate() {
+                let mut seg_start = start;
+                while seg_start < end && objects[seg_start].dummy {
+                    seg_start += 1;
+                }
+                let mut seg_end = end;
+                while seg_end > seg_start && objects[seg_end - 1].dummy {
+                    seg_end -= 1;
+                }
+
+                if seg_start < seg_end {
+                    let seg_id = if seg_idx == 0 {
+                        orig_id
+                    } else {
+                        max_id += 1;
+                        max_id
+                    };
+                    let mut seg_trk = Tracklet::new(
+                        seg_id,
+                        objects[seg_start].clone(),
+                        max_lost,
+                        base_mm.clone(),
+                    );
+                    for obj in &objects[(seg_start + 1)..seg_end] {
+                        seg_trk.append(obj.clone(), true);
+                    }
+                    new_tracks.push(seg_trk);
+                }
+                start = end;
+            }
+        }
+
+        self.tracks = new_tracks;
+        total_splits
+    }
+
     /// Merges linked tracklets, assigns branch daughter relationships, removes fragments,
     /// and recalculates lineage roots and generational depths.
     pub fn merge(&mut self, selected_hypotheses: &[Hypothesis]) {
@@ -521,5 +696,37 @@ mod tests {
         assert_eq!(mgr.tracks[0].length(), 1);
         assert_eq!(mgr.tracks[1].length(), 2);
         assert_ne!(mgr.tracks[0].id, mgr.tracks[1].id);
+    }
+
+    #[test]
+    fn test_split_geometric_divisions() {
+        let mut mgr = TrackManager::new();
+        let mm = test_motion_model();
+
+        // Mother at (50, 50) at t=0, greedily linked to daughter 1 at (60, 50) at t=1 -> (62, 50) at t=2
+        let mut mother = Tracklet::new(1, TrackObject::new(1, 50.0, 50.0, 0.0, 0), 5, mm.clone());
+        mother.append(TrackObject::new(2, 60.0, 50.0, 0.0, 1), false);
+        mother.append(TrackObject::new(3, 62.0, 50.0, 0.0, 2), false);
+        mgr.push_track(mother);
+
+        // Daughter 2 appears on opposite side at (40, 50) at t=1 -> (38, 50) at t=2
+        let mut d2 = Tracklet::new(2, TrackObject::new(4, 40.0, 50.0, 0.0, 1), 5, mm.clone());
+        d2.append(TrackObject::new(5, 38.0, 50.0, 0.0, 2), false);
+        mgr.push_track(d2);
+
+        // 1-frame noise speck on opposite side of another track should NOT trigger a split
+        let mut bystander = Tracklet::new(3, TrackObject::new(6, 200.0, 200.0, 0.0, 0), 5, mm.clone());
+        bystander.append(TrackObject::new(7, 210.0, 200.0, 0.0, 1), false);
+        mgr.push_track(bystander);
+        let speck = Tracklet::new(4, TrackObject::new(8, 190.0, 200.0, 0.0, 1), 5, mm);
+        mgr.push_track(speck);
+
+        let splits = mgr.split_geometric_divisions(40.0);
+        assert_eq!(splits, 1);
+        assert_eq!(mgr.num_tracks(), 5);
+        // Mother segment ends at t=0 (len 1), new daughter 1 starts at t=1 (len 2)
+        assert_eq!(mgr.tracks[0].length(), 1);
+        assert_eq!(mgr.tracks[1].length(), 2);
+        assert_eq!(mgr.tracks[1].track[0].t, 1);
     }
 }

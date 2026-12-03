@@ -219,20 +219,45 @@ impl<'a> HypothesisEngine<'a> {
         let mut d_eff = d;
         if trk1.length() >= 2 && dt >= 1.0 {
             let dt_steps = dt.round() as usize;
+            let cand_pos = trk2.track.first().unwrap().position();
             let pred_pos = trk1.motion_model.predict_position_after(dt_steps);
-            let pred_dist = (trk2.track.first().unwrap().position() - pred_pos).norm();
-            d_eff = d_eff.min(pred_dist);
+            let pred_dist = (cand_pos - pred_pos).norm();
 
-            // Bidirectional meeting-in-the-middle using trk2's initial real velocity
-            let mut real_iter = trk2.track.iter().filter(|o| !o.dummy);
-            if let (Some(o0), Some(o1)) = (real_iter.next(), real_iter.next()) {
-                if o1.t > o0.t {
-                    let v2 = (o1.position() - o0.position()) / ((o1.t - o0.t) as f64);
-                    let fwd_steps = (dt_steps / 2).max(1);
-                    let bwd_dt = (dt - fwd_steps as f64).max(0.0);
-                    let p1_mid = trk1.motion_model.predict_position_after(fwd_steps);
-                    let p2_mid = o0.position() - v2 * bwd_dt;
-                    d_eff = d_eff.min((p1_mid - p2_mid).norm());
+            // Check whether trk1 has strong directed velocity and candidate reverses direction
+            let mut real_rev = trk1.track.iter().rev().filter(|o| !o.dummy);
+            let mut reversed_fast = false;
+            if let (Some(last_o), Some(prev_o)) = (real_rev.next(), real_rev.next()) {
+                if last_o.t > prev_o.t {
+                    let v1 = (last_o.position() - prev_o.position()) / ((last_o.t - prev_o.t) as f64);
+                    let v1_speed = v1.norm();
+                    let disp = cand_pos - last_o.position();
+                    let disp_norm = disp.norm();
+                    if v1_speed > 3.5 && disp_norm > 1.0 {
+                        let cos_vel = disp.dot(&v1) / (disp_norm * v1_speed);
+                        if cos_vel < -0.5 {
+                            reversed_fast = true;
+                        }
+                    }
+                }
+            }
+
+            if reversed_fast {
+                // Penalize sharp velocity reversal on fast-moving tracks instead of granting stationary credit
+                d_eff = 0.5 * d + 0.5 * pred_dist;
+            } else {
+                d_eff = d_eff.min(pred_dist);
+
+                // Bidirectional meeting-in-the-middle using trk2's initial real velocity
+                let mut real_iter = trk2.track.iter().filter(|o| !o.dummy);
+                if let (Some(o0), Some(o1)) = (real_iter.next(), real_iter.next()) {
+                    if o1.t > o0.t {
+                        let v2 = (o1.position() - o0.position()) / ((o1.t - o0.t) as f64);
+                        let fwd_steps = (dt_steps / 2).max(1);
+                        let bwd_dt = (dt - fwd_steps as f64).max(0.0);
+                        let p1_mid = trk1.motion_model.predict_position_after(fwd_steps);
+                        let p2_mid = o0.position() - v2 * bwd_dt;
+                        d_eff = d_eff.min((p1_mid - p2_mid).norm());
+                    }
                 }
             }
         }
@@ -263,8 +288,32 @@ impl<'a> HypothesisEngine<'a> {
         let c0_first = c0.track.first().unwrap();
         let c1_first = c1.track.first().unwrap();
 
-        let d_c0 = c0_first.position() - parent_last.position();
-        let d_c1 = c1_first.position() - parent_last.position();
+        let p0 = c0_first.position();
+        let p1 = c1_first.position();
+        let mid_pos = 0.5 * (p0 + p1);
+
+        // Galilean-invariant mother reference: apply damped Kalman drift extrapolation only
+        // when the mother has substantial directed drift (> 4 px/frame) so collective sheet
+        // migration is compensated without perturbing stationary cells.
+        let static_ref = parent_last.position();
+        let ref_pos = if trk.length() >= 3 {
+            let pred1 = trk.motion_model.predict_position_after(1);
+            if (pred1 - static_ref).norm() > 4.0 {
+                let drift_ref = 0.5 * static_ref + 0.5 * pred1;
+                if (mid_pos - drift_ref).norm() < (mid_pos - static_ref).norm() {
+                    drift_ref
+                } else {
+                    static_ref
+                }
+            } else {
+                static_ref
+            }
+        } else {
+            static_ref
+        };
+
+        let d_c0 = p0 - ref_pos;
+        let d_c1 = p1 - ref_pos;
 
         let norm_c0 = d_c0.norm();
         let norm_c1 = d_c1.norm();
@@ -275,8 +324,7 @@ impl<'a> HypothesisEngine<'a> {
         };
 
         let mean_dist = 0.5 * (norm_c0 + norm_c1);
-        let mid_pos = 0.5 * (c0_first.position() + c1_first.position());
-        let mid_dist = (mid_pos - parent_last.position()).norm();
+        let mid_dist = (mid_pos - ref_pos).norm();
         let dist_penalty = if self.params.lambda_branch > 0.0 {
             (mean_dist + 0.5 * mid_dist) / self.params.lambda_branch
         } else {
@@ -305,6 +353,9 @@ impl<'a> HypothesisEngine<'a> {
         let c0_label = c0_first.label;
         let c1_label = c1_first.label;
 
+        let daughter_angle = 1.0 - ((1.0 - statrs::function::erf::erf(dot_product * 3.0)) / 2.0);
+
+        let mut unlabeled = false;
         let weight = if parent_label == ObjectStateLabel::Metaphase as u32 {
             if c0_label == ObjectStateLabel::Anaphase as u32 && c1_label == ObjectStateLabel::Anaphase as u32 {
                 0.01 // Best division match
@@ -318,13 +369,41 @@ impl<'a> HypothesisEngine<'a> {
         } else if c0_label == ObjectStateLabel::Anaphase as u32 || c1_label == ObjectStateLabel::Anaphase as u32 {
             2.0
         } else {
+            unlabeled = true;
             let n_apop_c0 = self.count_apoptosis(c0);
             let n_apop_c1 = self.count_apoptosis(c1);
             5.0 + 10.0 * self.p_dead(c0, n_apop_c0) + 10.0 * self.p_dead(c1, n_apop_c1)
         };
 
-        let daughter_angle = 1.0 - ((1.0 - statrs::function::erf::erf(dot_product * 3.0)) / 2.0);
-        (-weight * daughter_angle / (2.0 * self.params.lambda_branch) - dist_penalty - time_penalty)
+        // When no mitotic state labels are present, penalize strictly non-mitotic geometries
+        // (same-side `dot_product > 0`, extreme radial asymmetry `ratio > 4.0`, off-center
+        // midpoint `mid_dist > 0.75 * r_max`, or multi-frame asynchronous births) so noisy
+        // interior fragments are not falsely merged as divisions, while leaving all plausible
+        // opposing divisions (`dot_product <= 0.0`, `ratio <= 4.0`) completely unpenalized.
+        let mut unlabeled_geom_penalty = 0.0;
+        if unlabeled {
+            if dot_product > 0.0 {
+                unlabeled_geom_penalty += 3.5 * dot_product;
+            }
+            let r_max = norm_c0.max(norm_c1);
+            let r_min = norm_c0.min(norm_c1).max(1.0);
+            let ratio = r_max / r_min;
+            if ratio > 4.0 {
+                unlabeled_geom_penalty += 1.5 * (ratio - 4.0).min(4.0);
+            }
+            if r_max > 1.0 && mid_dist > 0.75 * r_max {
+                unlabeled_geom_penalty += 3.0 * ((mid_dist / r_max) - 0.75);
+            }
+            let async_dt = (dt_c0 - dt_c1).abs();
+            if async_dt > 1.0 {
+                unlabeled_geom_penalty += 2.5 * (async_dt - 1.0);
+            }
+        }
+
+        (-weight * daughter_angle / (2.0 * self.params.lambda_branch)
+            - dist_penalty
+            - time_penalty
+            - unlabeled_geom_penalty)
             .exp()
             * daughter_visual
     }

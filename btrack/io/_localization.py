@@ -24,11 +24,38 @@ from .utils import localizations_to_objects
 logger = logging.getLogger(__name__)
 
 
-def _is_unique(x: npt.NDArray) -> bool:
-    """Check whether a segmentation is equivalent to the labeled version."""
+def _ensure_labeled(x: npt.NDArray) -> tuple[npt.NDArray, bool]:
+    """Return `(labeled_array, already_unique)` without redundant connected-components passes.
+
+    * Boolean masks are always binary and require `skimage.measure.label`.
+    * Integer masks with `>= 2` distinct non-zero values are already instance-labeled
+      (e.g. CTC, Cellpose, StarDist); passing them directly preserves multi-part
+      instance labels (avoiding 1-px detached-pixel shattering) and skips costly 2D/3D `label()`.
+    * Integer masks with a single non-zero value (e.g. `{0, 1}` or `{0, 255}` binary masks,
+      or a frame containing a single labeled instance) run `label(x, return_num=True)` once:
+      if `num <= 1` the mask is already unique; if `num > 1` the connected-component relabeling
+      is returned directly.
+    """
     if x.dtype == bool:
-        return False
-    return np.array_equal(label(x), x)
+        return label(x), False
+
+    nz = x[x != 0]
+    if nz.size == 0:
+        return x, True
+
+    if nz.min() != nz.max():
+        return x, True
+
+    relabeled, num_components = label(x, return_num=True)
+    if num_components <= 1 and int(nz[0]) == 1:
+        return x, True
+    return relabeled, False
+
+
+def _is_unique(x: npt.NDArray) -> bool:
+    """Check whether a segmentation is already uniquely instance-labeled."""
+    _, is_unique = _ensure_labeled(x)
+    return is_unique
 
 
 def _concat_nodes(
@@ -117,7 +144,7 @@ class NodeProcessor:
         if segmentation.ndim not in (Dimensionality.TWO, Dimensionality.THREE):
             raise ValueError("Segmentation array must have 3 or 4 dims.")
 
-        labeled = segmentation if _is_unique(segmentation) else label(segmentation)
+        labeled, _ = _ensure_labeled(segmentation)
         props = regionprops(
             labeled,
             intensity_image=intensity_image,

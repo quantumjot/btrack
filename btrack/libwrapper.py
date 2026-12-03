@@ -99,6 +99,9 @@ class RustLibraryWrapper:
     def append(self, engine: _btrack_core.BayesianTracker, obj: btypes.PyTrackObject) -> None:
         engine.append(obj)
 
+    def append_batch(self, engine: _btrack_core.BayesianTracker, objects: list[btypes.PyTrackObject]) -> None:
+        engine.append_batch(objects)
+
     def track(self, engine: _btrack_core.BayesianTracker) -> btypes.PyTrackingInfo:
         info = engine.track()
         return btypes.PyTrackingInfo(
@@ -263,6 +266,16 @@ class RustLibraryWrapper:
             parent_one_ID=h.parent_one_ID,
             parent_two_ID=h.parent_two_ID,
         )
+
+    def get_hypothesis_counts(self, engine: _btrack_core.BayesianTracker) -> list[tuple[int, int]]:
+        return engine.get_hypothesis_counts()
+
+    def optimise(
+        self,
+        engine: _btrack_core.BayesianTracker,
+        options: dict | None = None,
+    ) -> list[int]:
+        return engine.optimise(options)
 
     def merge(self, engine: _btrack_core.BayesianTracker, h_array: np.ndarray, count: int) -> None:
         indices = np.asarray(h_array, dtype=np.uint32).ravel()[:count].tolist()

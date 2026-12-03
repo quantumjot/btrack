@@ -403,19 +403,35 @@ class BayesianTracker:
         """
 
         objects = localizations_to_objects(objects)
+        if not objects:
+            return
+
+        base_id = len(self._objects)
+        features = self.configuration.features
+        first_append = base_id == 0
 
         for idx, obj in enumerate(objects):
             if not isinstance(obj, btypes.PyTrackObject):
                 raise TypeError("track_object must be a `PyTrackObject`")
 
-            obj.ID = idx + len(self._objects)  # make sure ID tracks properly
+            obj.ID = idx + base_id  # make sure ID tracks properly
 
             # call the `obj.set_features` method for each object, which will
             # set the pointer to the array for the tracker
-            obj.set_features(self.configuration.features)
+            obj.set_features(features)
 
-            self._frame_range[1] = max(obj.t, self._frame_range[1])
-            _ = self._lib.append(self._engine, obj)
+            if first_append and idx == 0:
+                self._frame_range[0] = obj.t
+                self._frame_range[1] = obj.t
+            else:
+                self._frame_range[0] = min(obj.t, self._frame_range[0])
+                self._frame_range[1] = max(obj.t, self._frame_range[1])
+
+        if hasattr(self._lib, "append_batch"):
+            self._lib.append_batch(self._engine, objects)
+        else:
+            for obj in objects:
+                _ = self._lib.append(self._engine, obj)
 
         # store a copy of the list of objects
         self._objects += objects
@@ -546,39 +562,75 @@ class BayesianTracker:
         logger.info(f"Loading hypothesis model: {self.hypothesis_model.name}")
 
         logger.info(f"Calculating hypotheses (relax: {self.hypothesis_model.relax})...")
-        hypotheses = self.hypotheses()
-
-        # if we have not been provided with optimizer options, use the default
-        # from the configuration.
         options = (
             options if options is not None else self.configuration.optimizer_options
         )
 
-        # if we don't have any hypotheses return
-        if not hypotheses:
-            logger.warning("No hypotheses could be found.")
-            return []
+        if hasattr(self._lib, "optimise") and hasattr(self._lib, "get_hypothesis_counts"):
+            if not self.hypothesis_model:
+                raise AttributeError("Hypothesis model has not been specified.")
 
-        # set up the track optimiser
-        track_linker = optimiser.TrackOptimiser(options=options)
-        track_linker.hypotheses = hypotheses
-        selected_hypotheses = track_linker.optimise()
-        optimised = [hypotheses[i] for i in selected_hypotheses]
-
-        if not optimised:
-            logger.warning("Optimization failed.")
-            return []
-
-        h_original = [h.hypothesis_type for h in hypotheses]
-        h_optimise = [h.hypothesis_type for h in optimised]
-        h_types = sorted(set(h_original), key=lambda h: h.value)
-
-        for h_type in h_types:
-            logger.info(
-                f" - {h_type}: {h_optimise.count(h_type)}"
-                f" (of {h_original.count(h_type)})"
+            n_hypotheses = self._lib.create_hypotheses(
+                self._engine,
+                self.hypothesis_model.as_ctype(),
+                self._frame_range[0],
+                self._frame_range[1],
             )
-        logger.info(f" - TOTAL: {len(hypotheses)} hypotheses")
+            if n_hypotheses == 0:
+                logger.warning("No hypotheses could be found.")
+                return []
+
+            logger.info("Setting up constraints matrix for global optimisation...")
+            logger.info(f"Using optimizer options: {options}...")
+            logger.info("Optimizing with pure Rust MILP solver (microlp)...")
+            selected_hypotheses = self._lib.optimise(self._engine, options)
+            logger.info(
+                f"Optimization complete. (Selected {len(selected_hypotheses)} hypotheses)"
+            )
+
+            optimised = [
+                self._lib.get_hypothesis(self._engine, i) for i in selected_hypotheses
+            ]
+            if not optimised:
+                logger.warning("Optimization failed.")
+                return []
+
+            counts_orig = {
+                constants.Fates(htype): cnt
+                for htype, cnt in self._lib.get_hypothesis_counts(self._engine)
+            }
+            h_optimise = [h.hypothesis_type for h in optimised]
+            for h_type in sorted(counts_orig, key=lambda h: h.value):
+                logger.info(
+                    f" - {h_type}: {h_optimise.count(h_type)}"
+                    f" (of {counts_orig[h_type]})"
+                )
+            logger.info(f" - TOTAL: {n_hypotheses} hypotheses")
+        else:
+            hypotheses = self.hypotheses()
+            if not hypotheses:
+                logger.warning("No hypotheses could be found.")
+                return []
+
+            track_linker = optimiser.TrackOptimiser(options=options)
+            track_linker.hypotheses = hypotheses
+            selected_hypotheses = track_linker.optimise()
+            optimised = [hypotheses[i] for i in selected_hypotheses]
+
+            if not optimised:
+                logger.warning("Optimization failed.")
+                return []
+
+            h_original = [h.hypothesis_type for h in hypotheses]
+            h_optimise = [h.hypothesis_type for h in optimised]
+            h_types = sorted(set(h_original), key=lambda h: h.value)
+
+            for h_type in h_types:
+                logger.info(
+                    f" - {h_type}: {h_optimise.count(h_type)}"
+                    f" (of {h_original.count(h_type)})"
+                )
+            logger.info(f" - TOTAL: {len(hypotheses)} hypotheses")
 
         # now that we have generated the optimal sequence, merge all of the
         # tracks, delete fragments and assign divisions

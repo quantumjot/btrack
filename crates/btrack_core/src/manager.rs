@@ -301,10 +301,12 @@ impl TrackManager {
             return 0;
         }
 
-        // Index all consecutive real (t-1 -> t) transitions by frame t:
-        // frame_steps[t] = Vec<(trk_idx, prev_obs_idx, curr_obs_idx)>
-        let mut frame_steps: HashMap<usize, Vec<(usize, usize, usize)>> = HashMap::new();
+        // Index consecutive real (t-1 -> t) transitions by arrival frame t:
+        // frame_steps[t] = Vec<(trk_idx, prev2_obs_idx, prev_obs_idx, curr_obs_idx)>
+        let mut frame_steps: HashMap<usize, Vec<(usize, Option<usize>, usize, usize)>> =
+            HashMap::new();
         for (trk_idx, trk) in self.tracks.iter().enumerate() {
+            let mut prev2_real: Option<(usize, usize)> = None;
             let mut prev_real: Option<(usize, usize)> = None;
             for (i, obj) in trk.track.iter().enumerate() {
                 if obj.dummy {
@@ -312,9 +314,20 @@ impl TrackManager {
                 }
                 if let Some((prev_i, prev_t)) = prev_real {
                     if obj.t == prev_t + 1 {
-                        frame_steps.entry(obj.t).or_default().push((trk_idx, prev_i, i));
+                        let p2_idx = prev2_real.and_then(|(i2, t2)| {
+                            if prev_t == t2 + 1 {
+                                Some(i2)
+                            } else {
+                                None
+                            }
+                        });
+                        frame_steps
+                            .entry(obj.t)
+                            .or_default()
+                            .push((trk_idx, p2_idx, prev_i, i));
                     }
                 }
+                prev2_real = prev_real;
                 prev_real = Some((i, obj.t));
             }
         }
@@ -352,41 +365,58 @@ impl TrackManager {
             let p2 = d2_obj.position();
             let mut best: Option<(f64, usize, usize)> = None; // (score, m_trk_idx, curr_i)
 
-            for &(m_idx, prev_i, curr_i) in candidates {
+            for &(m_idx, prev2_i, prev_i, curr_i) in candidates {
                 if m_idx == d2_idx {
                     continue;
                 }
-                let m_pos = self.tracks[m_idx].track[prev_i].position();
-                let d1_pos = self.tracks[m_idx].track[curr_i].position();
+                let m_trk = &self.tracks[m_idx];
+                let prev_obj = &m_trk.track[prev_i];
+                let curr_obj = &m_trk.track[curr_i];
 
-                let v1 = d1_pos - m_pos;
-                let v2 = p2 - m_pos;
-                let r1 = v1.norm();
-                let r2 = v2.norm();
+                let m_static = prev_obj.position();
+                let d1_pos = curr_obj.position();
 
-                if r1 <= 1.0 || r2 <= 1.0 || r1 > dist_thresh || r2 > dist_thresh {
-                    continue;
+                // Evaluate static mother position, plus drift-compensated position only when
+                // the mother has substantial directed drift (> 4 px/frame) so Brownian jiggle
+                // in dense stationary monolayers does not create false splits.
+                let mut refs = vec![m_static];
+                if let Some(i2) = prev2_i {
+                    let v_pre = m_static - m_trk.track[i2].position();
+                    if v_pre.norm() > 4.0 {
+                        refs.push(m_static + 0.5 * v_pre);
+                    }
                 }
 
-                let r_max = r1.max(r2);
-                let r_min = r1.min(r2);
-                if r_max > 3.5 * r_min {
-                    continue;
-                }
+                for m_pos in refs {
+                    let v1 = d1_pos - m_pos;
+                    let v2 = p2 - m_pos;
+                    let r1 = v1.norm();
+                    let r2 = v2.norm();
 
-                let cos_theta = v1.dot(&v2) / (r1 * r2);
-                if cos_theta >= -0.35 {
-                    continue;
-                }
+                    if r1 <= 1.0 || r2 <= 1.0 || r1 > dist_thresh || r2 > dist_thresh {
+                        continue;
+                    }
 
-                let mid_dist = (0.5 * (d1_pos + p2) - m_pos).norm();
-                if mid_dist >= 0.65 * r_max {
-                    continue;
-                }
+                    let r_max = r1.max(r2);
+                    let r_min = r1.min(r2);
+                    if r_max > 3.5 * r_min {
+                        continue;
+                    }
 
-                let score = mid_dist / dist_thresh + 0.5 * (1.0 + cos_theta);
-                if best.map_or(true, |(best_score, _, _)| score < best_score) {
-                    best = Some((score, m_idx, curr_i));
+                    let cos_theta = v1.dot(&v2) / (r1 * r2);
+                    if cos_theta >= -0.35 {
+                        continue;
+                    }
+
+                    let mid_dist = (0.5 * (d1_pos + p2) - m_pos).norm();
+                    if mid_dist >= 0.65 * r_max {
+                        continue;
+                    }
+
+                    let score = mid_dist / dist_thresh + 0.5 * (1.0 + cos_theta);
+                    if best.map_or(true, |(best_score, _, _)| score < best_score) {
+                        best = Some((score, m_idx, curr_i));
+                    }
                 }
             }
 

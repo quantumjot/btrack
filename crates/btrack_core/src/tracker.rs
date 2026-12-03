@@ -10,7 +10,8 @@ use crate::lap::{solve_partial_lap, LapEdge};
 use crate::manager::TrackManager;
 use crate::motion::MotionModel;
 use crate::pdf::{
-    feature_norm, multivariate_erf_fast, precompute_erf_inv_denom, vmf_likelihood_ratio_fast,
+    feature_norm, multivariate_gaussian_likelihood, precompute_gaussian_params,
+    vmf_likelihood_ratio_fast,
 };
 use crate::tracklet::Tracklet;
 use crate::types::{
@@ -228,6 +229,14 @@ impl BayesianTracker {
                 continue;
             }
 
+            // Fast O(N) sparse path for Approximate mode when full candidate graph is not requested
+            if self.config.update_mode == 1 && !self.manager.store_candidate_graph {
+                self.step_approximate_sparse(&new_objects);
+                step += 1;
+                self.current_frame += 1;
+                continue;
+            }
+
             // Compute belief matrix: rows = (n_obs + 1), cols = n_active
             let mut belief = DMatrix::zeros(n_obs + 1, n_active);
 
@@ -305,16 +314,15 @@ impl BayesianTracker {
             let trk_idx = self.active_indices[col];
             let trk = &self.manager.tracks[trk_idx];
 
-            let (mu, inv_denom, last_label) = if self.config.use_motion_features {
+            let (gauss_params, last_label) = if self.config.use_motion_features {
                 let pred = trk.predict();
                 let label = trk.track.last().map(|o| o.label).unwrap_or(0);
                 (
-                    [pred.mu[0], pred.mu[1], pred.mu[2]],
-                    precompute_erf_inv_denom(&pred),
+                    Some(precompute_gaussian_params(&pred, self.config.accuracy, is_2d)),
                     label,
                 )
             } else {
-                ([0.0; 3], [0.0; 3], 0)
+                (None, 0)
             };
 
             let (last_features, trk_norm) = if self.config.use_visual_features {
@@ -334,14 +342,8 @@ impl BayesianTracker {
             for (row, obj) in new_objects.iter().enumerate() {
                 let mut ratio = 1.0;
 
-                if self.config.use_motion_features {
-                    let mut prob_assign = multivariate_erf_fast(
-                        &mu,
-                        &inv_denom,
-                        &obj_positions[row],
-                        self.config.accuracy,
-                        is_2d,
-                    );
+                if let Some(ref gp) = gauss_params {
+                    let mut prob_assign = multivariate_gaussian_likelihood(gp, &obj_positions[row]);
 
                     if self.config.disallow_metaphase_anaphase_linking
                         && (last_label == ObjectStateLabel::Metaphase as u32
@@ -433,18 +435,17 @@ impl BayesianTracker {
         for (col, &trk_idx) in self.active_indices.iter().enumerate() {
             let trk = &self.manager.tracks[trk_idx];
 
-            let (mu, inv_denom, last_label, query_pos) = if self.config.use_motion_features {
+            let (gauss_params, last_label, query_pos) = if self.config.use_motion_features {
                 let pred = trk.predict();
                 let label = trk.track.last().map(|o| o.label).unwrap_or(0);
                 let pred_pos = pred.position();
                 (
-                    [pred.mu[0], pred.mu[1], pred.mu[2]],
-                    precompute_erf_inv_denom(&pred),
+                    Some(precompute_gaussian_params(&pred, self.config.accuracy, is_2d)),
                     label,
                     pred_pos,
                 )
             } else {
-                ([0.0; 3], [0.0; 3], 0, trk.position())
+                (None, 0, trk.position())
             };
 
             let neighbors = bin.get_near(&query_pos);
@@ -480,14 +481,8 @@ impl BayesianTracker {
                 let obj = &new_objects[idx];
                 let mut ratio = 1.0;
 
-                if self.config.use_motion_features {
-                    let mut prob_assign = multivariate_erf_fast(
-                        &mu,
-                        &inv_denom,
-                        &obj_positions[idx],
-                        self.config.accuracy,
-                        is_2d,
-                    );
+                if let Some(ref gp) = gauss_params {
+                    let mut prob_assign = multivariate_gaussian_likelihood(gp, &obj_positions[idx]);
 
                     if self.config.disallow_metaphase_anaphase_linking
                         && (last_label == ObjectStateLabel::Metaphase as u32
@@ -527,6 +522,190 @@ impl BayesianTracker {
             }
             belief[(n_obs, col)] = 1.0 * inv_s;
         }
+    }
+
+    /// Sparse O(N) belief evaluation + LAP linking for Approximate update mode,
+    /// avoiding dense `O(N_obs * N_active)` matrix allocation and scanning.
+    fn step_approximate_sparse(&mut self, new_objects: &[TrackObject]) {
+        let n_active = self.active_indices.len();
+        let n_obs = new_objects.len();
+
+        let t_belief = Instant::now();
+        let mut bin = ObjectBin::new(self.config.max_search_radius, 1.0);
+        for (i, obj) in new_objects.iter().enumerate() {
+            bin.add_object(&obj.position(), i);
+        }
+
+        let obj_positions: Vec<[f64; 3]> = new_objects.iter().map(|o| [o.x, o.y, o.z]).collect();
+        let obj_norms: Vec<f64> = if self.config.use_visual_features {
+            new_objects
+                .iter()
+                .map(|o| feature_norm(o.features.as_slice()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
+        let is_2d = self.volume.is_2d();
+        let max_r = self.config.max_search_radius;
+
+        // Per-column result: (inv_s = p_lost, best_obs_if_gt_lost, Vec<(LapEdge, ratio)>)
+        let eval_col = |col: usize| -> (f64, Option<usize>, Vec<(LapEdge, f64)>) {
+            let trk_idx = self.active_indices[col];
+            let trk = &self.manager.tracks[trk_idx];
+
+            let (gauss_params, last_label, query_pos) = if self.config.use_motion_features {
+                let pred = trk.predict();
+                let label = trk.track.last().map(|o| o.label).unwrap_or(0);
+                let pred_pos = pred.position();
+                (
+                    Some(precompute_gaussian_params(&pred, self.config.accuracy, is_2d)),
+                    label,
+                    pred_pos,
+                )
+            } else {
+                (None, 0, trk.position())
+            };
+
+            let neighbors = bin.get_near(&query_pos);
+            if neighbors.is_empty() {
+                return (1.0, None, Vec::new());
+            }
+
+            let (last_features, trk_norm) = if self.config.use_visual_features {
+                if !trk.feature_ema.is_empty() {
+                    (Some(trk.feature_ema.as_slice()), trk.feature_ema_norm)
+                } else {
+                    let f = trk.track.last().unwrap().features.as_slice();
+                    let n = feature_norm(f);
+                    (Some(f), n)
+                }
+            } else {
+                (None, 0.0)
+            };
+
+            let mut sum_lambda = 0.0;
+            let mut col_edges: Vec<(LapEdge, f64)> = Vec::new();
+            let mut best_obs: Option<usize> = None;
+            let mut best_ratio = 1.0; // threshold > 1.0 corresponds to p_obs > p_lost
+
+            for &idx in &neighbors {
+                let obj = &new_objects[idx];
+                let mut ratio = 1.0;
+
+                if let Some(ref gp) = gauss_params {
+                    let mut prob_assign = multivariate_gaussian_likelihood(gp, &obj_positions[idx]);
+
+                    if self.config.disallow_metaphase_anaphase_linking
+                        && (last_label == ObjectStateLabel::Metaphase as u32
+                            || last_label == ObjectStateLabel::Prometaphase as u32)
+                        && obj.label == ObjectStateLabel::Anaphase as u32
+                    {
+                        prob_assign = 0.0;
+                    }
+
+                    ratio *= prob_assign / p_not_assign_spatial;
+                }
+
+                if let Some(lf) = last_features {
+                    let ratio_visual = vmf_likelihood_ratio_fast(
+                        lf,
+                        trk_norm,
+                        obj.features.as_slice(),
+                        obj_norms[idx],
+                        self.config.feature_concentration,
+                    );
+                    if self.config.use_motion_features {
+                        ratio *= ratio_visual;
+                    } else {
+                        ratio *= ratio_visual / p_not_assign_spatial;
+                    }
+                }
+
+                sum_lambda += ratio;
+
+                // p_obs > p_lost <=> ratio > 1.0
+                if ratio > 1.0 {
+                    let dist = (query_pos - obj.position()).norm();
+                    if dist <= max_r {
+                        col_edges.push((
+                            LapEdge {
+                                track: col,
+                                obs: idx,
+                                obs_pos: obj_positions[idx],
+                                delta_cost: -ratio.ln(),
+                            },
+                            ratio,
+                        ));
+                        if ratio > best_ratio {
+                            best_ratio = ratio;
+                            best_obs = Some(idx);
+                        }
+                    }
+                }
+            }
+
+            let inv_s = 1.0 / (1.0 + sum_lambda);
+            (inv_s, best_obs, col_edges)
+        };
+
+        let col_results: Vec<(f64, Option<usize>, Vec<(LapEdge, f64)>)> = if n_active >= 64 {
+            (0..n_active).into_par_iter().map(eval_col).collect()
+        } else {
+            (0..n_active).map(eval_col).collect()
+        };
+        self.statistics.t_update_belief = t_belief.elapsed().as_secs_f32() * 1000.0;
+
+        let t_link = Instant::now();
+        let mut edges: Vec<LapEdge> = Vec::with_capacity(n_active * 2);
+        let mut top_choice_counts: HashMap<usize, usize> = HashMap::new();
+
+        for (_, best_obs, col_edges) in &col_results {
+            if let Some(obs_idx) = *best_obs {
+                *top_choice_counts.entry(obs_idx).or_insert(0) += 1;
+            }
+            for (edge, _) in col_edges {
+                edges.push(*edge);
+            }
+        }
+
+        self.statistics.n_conflicts += top_choice_counts.values().filter(|&&c| c > 1).count();
+
+        let assignment = solve_partial_lap(n_active, n_obs, &edges);
+        let mut matched_obs = vec![false; n_obs];
+
+        for (col, &trk_idx) in self.active_indices.iter().enumerate() {
+            let (inv_s, _, ref col_edges) = col_results[col];
+            if let Some(obj_idx) = assignment[col] {
+                self.manager.tracks[trk_idx]
+                    .append(new_objects[obj_idx].clone(), self.config.use_motion_features);
+                matched_obs[obj_idx] = true;
+                let ratio = col_edges
+                    .iter()
+                    .find(|(e, _)| e.obs == obj_idx)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(1.0);
+                self.statistics.p_link = (ratio * inv_s) as f32;
+            } else {
+                self.manager.tracks[trk_idx].append_dummy(self.config.use_motion_features);
+                self.statistics.n_lost += 1;
+                self.statistics.p_lost = inv_s as f32;
+            }
+        }
+
+        for (obj_idx, obj) in new_objects.iter().enumerate() {
+            if !matched_obs[obj_idx] {
+                let new_trk = Tracklet::new(
+                    self.next_track_id(),
+                    obj.clone(),
+                    self.config.max_lost,
+                    self.motion_model.clone(),
+                );
+                self.manager.push_track(new_trk);
+            }
+        }
+        self.statistics.t_update_link = t_link.elapsed().as_secs_f32() * 1000.0;
     }
 
     /// Associates tracks with observations via optimal 1-to-1 Linear Assignment (LAP)
@@ -850,5 +1029,39 @@ mod tests {
         assert_eq!(tracker.manager.tracks[1].length(), 2);
         assert_eq!(tracker.manager.tracks[0].track[1].id, 4);
         assert_eq!(tracker.manager.tracks[1].track[1].id, 3);
+    }
+
+    #[test]
+    fn test_approximate_sparse_matches_exact() {
+        let objs = vec![
+            TrackObject::new(1, 10.0, 10.0, 0.0, 0),
+            TrackObject::new(2, 80.0, 80.0, 0.0, 0),
+            TrackObject::new(3, 12.0, 11.0, 0.0, 1),
+            TrackObject::new(4, 82.0, 79.0, 0.0, 1),
+            TrackObject::new(5, 14.0, 12.0, 0.0, 2),
+            TrackObject::new(6, 84.0, 78.0, 0.0, 2),
+        ];
+
+        let mut exact_tracker = BayesianTracker::new(test_motion_model(), TrackerConfig::default());
+        exact_tracker.append(objs.clone());
+        exact_tracker.track_all().unwrap();
+
+        let mut approx_cfg = TrackerConfig::default();
+        approx_cfg.update_mode = 1;
+        let mut approx_tracker = BayesianTracker::new(test_motion_model(), approx_cfg);
+        approx_tracker.append(objs);
+        approx_tracker.track_all().unwrap();
+
+        assert_eq!(exact_tracker.manager.tracks.len(), approx_tracker.manager.tracks.len());
+        for (te, ta) in exact_tracker
+            .manager
+            .tracks
+            .iter()
+            .zip(approx_tracker.manager.tracks.iter())
+        {
+            let ids_e: Vec<i64> = te.track.iter().map(|o| o.id).collect();
+            let ids_a: Vec<i64> = ta.track.iter().map(|o| o.id).collect();
+            assert_eq!(ids_e, ids_a);
+        }
     }
 }

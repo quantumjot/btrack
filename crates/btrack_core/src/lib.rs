@@ -368,6 +368,47 @@ pub struct PyBayesianTracker {
 }
 
 #[cfg(feature = "python")]
+impl PyBayesianTracker {
+    fn extract_track_object(obj: &Bound<'_, pyo3::PyAny>) -> PyResult<TrackObject> {
+        let id: i64 = obj.getattr("ID")?.extract()?;
+        let x: f64 = obj.getattr("x")?.extract()?;
+        let y: f64 = obj.getattr("y")?.extract()?;
+        let z: f64 = obj.getattr("z")?.extract()?;
+        let t: usize = obj.getattr("t")?.extract()?;
+        let dummy: bool = obj.getattr("dummy").and_then(|v| v.extract()).unwrap_or(false);
+        let states: usize = obj.getattr("states").and_then(|v| v.extract()).unwrap_or(1);
+        let label: u32 = obj.getattr("label").and_then(|v| v.extract()).unwrap_or(0);
+
+        let n_features: usize = obj.getattr("n_features").and_then(|v| v.extract()).unwrap_or(0);
+        let feat = if n_features > 0 {
+            if let Ok(feat_obj) = obj.getattr("_features") {
+                if let Ok(v) = feat_obj.extract::<Vec<f64>>() {
+                    DVector::from_vec(v)
+                } else {
+                    DVector::zeros(0)
+                }
+            } else {
+                DVector::zeros(0)
+            }
+        } else {
+            DVector::zeros(0)
+        };
+
+        Ok(TrackObject {
+            id,
+            x,
+            y,
+            z,
+            t,
+            dummy,
+            states,
+            label,
+            features: feat,
+        })
+    }
+}
+
+#[cfg(feature = "python")]
 #[pymethods]
 impl PyBayesianTracker {
     #[new]
@@ -541,42 +582,20 @@ impl PyBayesianTracker {
 
     #[pyo3(name = "append")]
     fn append_py(&mut self, obj: &Bound<'_, pyo3::PyAny>) -> PyResult<()> {
-        let id: i64 = obj.getattr("ID")?.extract()?;
-        let x: f64 = obj.getattr("x")?.extract()?;
-        let y: f64 = obj.getattr("y")?.extract()?;
-        let z: f64 = obj.getattr("z")?.extract()?;
-        let t: usize = obj.getattr("t")?.extract()?;
-        let dummy: bool = obj.getattr("dummy").and_then(|v| v.extract()).unwrap_or(false);
-        let states: usize = obj.getattr("states").and_then(|v| v.extract()).unwrap_or(1);
-        let label: u32 = obj.getattr("label").and_then(|v| v.extract()).unwrap_or(0);
-
-        let n_features: usize = obj.getattr("n_features").and_then(|v| v.extract()).unwrap_or(0);
-        let feat = if n_features > 0 {
-            if let Ok(feat_obj) = obj.getattr("_features") {
-                if let Ok(v) = feat_obj.extract::<Vec<f64>>() {
-                    DVector::from_vec(v)
-                } else {
-                    DVector::zeros(0)
-                }
-            } else {
-                DVector::zeros(0)
-            }
-        } else {
-            DVector::zeros(0)
-        };
-
-        let track_obj = TrackObject {
-            id,
-            x,
-            y,
-            z,
-            t,
-            dummy,
-            states,
-            label,
-            features: feat,
-        };
+        let track_obj = Self::extract_track_object(obj)?;
         self.inner.append(vec![track_obj]);
+        Ok(())
+    }
+
+    fn append_batch(&mut self, objects: &Bound<'_, pyo3::PyAny>) -> PyResult<()> {
+        let iter = objects.iter()?;
+        let cap = objects.len().unwrap_or(0);
+        let mut batch = Vec::with_capacity(cap);
+        for item in iter {
+            let obj = item?;
+            batch.push(Self::extract_track_object(&obj)?);
+        }
+        self.inner.append(batch);
         Ok(())
     }
 
@@ -872,14 +891,33 @@ impl PyBayesianTracker {
             }
         }
 
-        let f0 = start_frame.unwrap_or(0);
-        let f1 = stop_frame.unwrap_or(usize::MAX);
+        let (default_f0, default_f1) = if self.inner.manager.graph_nodes.is_empty() {
+            (0, 0)
+        } else {
+            let mut min_t = usize::MAX;
+            let mut max_t = 0usize;
+            for n in &self.inner.manager.graph_nodes {
+                min_t = min_t.min(n.t);
+                max_t = max_t.max(n.t);
+            }
+            (min_t, max_t)
+        };
+        let f0 = start_frame.unwrap_or(default_f0);
+        let f1 = stop_frame.unwrap_or(default_f1);
 
         let mut engine = HypothesisEngine::new(hp, &self.inner.volume, (f0, f1));
         let hyps = engine.create(&mut self.inner.manager);
         let count = hyps.len();
         self.stored_hypotheses = hyps;
         count
+    }
+
+    fn get_hypothesis_counts(&self) -> Vec<(u32, usize)> {
+        let mut counts = std::collections::BTreeMap::<u32, usize>::new();
+        for h in &self.stored_hypotheses {
+            *counts.entry(h.hypothesis_type as u32).or_insert(0) += 1;
+        }
+        counts.into_iter().collect()
     }
 
     fn get_hypotheses(&self) -> Vec<PyHypothesis> {

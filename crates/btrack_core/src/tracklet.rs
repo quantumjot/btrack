@@ -97,12 +97,11 @@ impl Tracklet {
         }
         self.track.push(obj);
 
+        // Store one-step prior prediction before measurement update, then filtered Kalman state after update
+        self.prediction.push(self.predict());
         if update_model {
             self.motion_model.update(self.track.last().unwrap());
         }
-
-        // Store prediction before update and Kalman state
-        self.prediction.push(self.predict());
         self.kalman.push(self.motion_model.predict());
 
         if is_dummy {

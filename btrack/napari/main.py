@@ -20,6 +20,8 @@ import napari
 import logging
 from pathlib import Path
 
+import numpy as np
+
 __all__ = [
     "create_btrack_widget",
 ]
@@ -246,7 +248,10 @@ def run(
     config = unscaled_config.scale_config()
     segmentation_name = btrack_widget.segmentation.currentText()
     segmentation = btrack_widget.viewer.layers[segmentation_name]
-    data, properties, graph = _run_tracker(segmentation, config)
+    auto_calibrate = btrack_widget.auto_calibrate.isChecked()
+    data, properties, graph = _run_tracker(
+        segmentation, config, auto_calibrate=auto_calibrate
+    )
 
     btrack_widget.viewer.add_tracks(
         data=data,
@@ -266,32 +271,55 @@ def run(
 def _run_tracker(
     segmentation: napari.layers.Image | napari.layers.Labels,
     tracker_config: TrackerConfig,
+    auto_calibrate: bool = True,
 ) -> tuple[npt.NDArray, dict, dict]:
     """
     Runs BayesianTracker with given segmentation and configuration.
     """
     num_steps = 5 if tracker_config.enable_optimisation else 4
 
+    # Respect anisotropic spatial scale from the napari layer (T, [Z,] Y, X)
+    spatial_scale = tuple(float(s) for s in segmentation.scale[1:])
+    is_scaled = len(spatial_scale) > 0 and not np.allclose(spatial_scale, 1.0)
+    scale_arg = spatial_scale if is_scaled else None
+
     with (
         btrack.BayesianTracker() as tracker,
         napari.utils.progress(total=num_steps) as pbr,
     ):
+        # append the objects to be tracked
+        pbr.set_description("Convert segmentation to trackable objects")
+        segmented_objects = segmentation_to_objects(
+            segmentation.data, scale=scale_arg
+        )
+        pbr.update(1)
+
         pbr.set_description("Initialising the tracker")
+        if auto_calibrate:
+            tracker_config = btrack.config.estimate_config(
+                segmented_objects,
+                base_config=tracker_config,
+                scale=scale_arg,
+            )
+        elif scale_arg is not None:
+            tracker_config = btrack.config.scale_config(tracker_config, scale_arg)
         tracker.configure(tracker_config)
         pbr.update(1)
 
-        # append the objects to be tracked
-        pbr.set_description("Convert segmentation to trackable objects")
-        segmented_objects = segmentation_to_objects(segmentation.data)
-        pbr.update(1)
         tracker.append(segmented_objects)
 
         # set the volume
         # btrack order of dimensions is XY(Z)
-        # napari order of dimensions is T(Z)XY
+        # napari order of dimensions is T(Z)YX
         # so we ignore the first dimension (time) and reverse the others
         dimensions = segmentation.level_shapes[0, 1:]
-        tracker.volume = tuple((0, dimension) for dimension in reversed(dimensions))
+        if scale_arg is not None:
+            tracker.volume = tuple(
+                (0, float(dim) * s)
+                for dim, s in zip(reversed(dimensions), reversed(scale_arg))
+            )
+        else:
+            tracker.volume = tuple((0, dimension) for dimension in reversed(dimensions))
 
         # track them (in interactive mode)
         pbr.set_description("Run tracking")
@@ -307,6 +335,10 @@ def _run_tracker(
         # get the tracks in a format for napari visualization
         pbr.set_description("Convert to napari tracks layer")
         data, properties, graph = tracker.to_napari()
+        if scale_arg is not None and len(data) > 0:
+            # Convert physical coords back to voxel coords since add_tracks applies layer scale
+            data = data.copy()
+            data[:, 2:] /= np.asarray(scale_arg, dtype=float)
         pbr.update(1)
 
         return data, properties, graph

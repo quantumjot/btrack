@@ -10,8 +10,8 @@ use crate::lap::{solve_partial_lap, LapEdge};
 use crate::manager::TrackManager;
 use crate::motion::MotionModel;
 use crate::pdf::{
-    feature_norm, multivariate_gaussian_likelihood, precompute_gaussian_params,
-    vmf_likelihood_ratio_fast,
+    gaussian_feature_bayes_factor, multivariate_gaussian_likelihood,
+    precompute_gaussian_params,
 };
 use crate::tracklet::Tracklet;
 use crate::types::{
@@ -297,14 +297,6 @@ impl BayesianTracker {
         }
 
         let obj_positions: Vec<[f64; 3]> = new_objects.iter().map(|o| [o.x, o.y, o.z]).collect();
-        let obj_norms: Vec<f64> = if self.config.use_visual_features {
-            new_objects
-                .iter()
-                .map(|o| feature_norm(o.features.as_slice()))
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
         let is_2d = self.volume.is_2d();
@@ -325,16 +317,14 @@ impl BayesianTracker {
                 (None, 0)
             };
 
-            let (last_features, trk_norm) = if self.config.use_visual_features {
+            let last_features = if self.config.use_visual_features {
                 if !trk.feature_ema.is_empty() {
-                    (Some(trk.feature_ema.as_slice()), trk.feature_ema_norm)
+                    Some(trk.feature_ema.as_slice())
                 } else {
-                    let f = trk.track.last().unwrap().features.as_slice();
-                    let n = feature_norm(f);
-                    (Some(f), n)
+                    Some(trk.track.last().unwrap().features.as_slice())
                 }
             } else {
-                (None, 0.0)
+                None
             };
 
             let mut sum_lambda = 0.0;
@@ -357,11 +347,9 @@ impl BayesianTracker {
                 }
 
                 if let Some(lf) = last_features {
-                    let ratio_visual = vmf_likelihood_ratio_fast(
+                    let ratio_visual = gaussian_feature_bayes_factor(
                         lf,
-                        trk_norm,
                         obj.features.as_slice(),
-                        obj_norms[row],
                         self.config.feature_concentration,
                     );
                     if self.config.use_motion_features {
@@ -420,14 +408,6 @@ impl BayesianTracker {
         }
 
         let obj_positions: Vec<[f64; 3]> = new_objects.iter().map(|o| [o.x, o.y, o.z]).collect();
-        let obj_norms: Vec<f64> = if self.config.use_visual_features {
-            new_objects
-                .iter()
-                .map(|o| feature_norm(o.features.as_slice()))
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
         let is_2d = self.volume.is_2d();
@@ -458,16 +438,14 @@ impl BayesianTracker {
                 continue;
             }
 
-            let (last_features, trk_norm) = if self.config.use_visual_features {
+            let last_features = if self.config.use_visual_features {
                 if !trk.feature_ema.is_empty() {
-                    (Some(trk.feature_ema.as_slice()), trk.feature_ema_norm)
+                    Some(trk.feature_ema.as_slice())
                 } else {
-                    let f = trk.track.last().unwrap().features.as_slice();
-                    let n = feature_norm(f);
-                    (Some(f), n)
+                    Some(trk.track.last().unwrap().features.as_slice())
                 }
             } else {
-                (None, 0.0)
+                None
             };
 
             // Clear column
@@ -496,11 +474,9 @@ impl BayesianTracker {
                 }
 
                 if let Some(lf) = last_features {
-                    let ratio_visual = vmf_likelihood_ratio_fast(
+                    let ratio_visual = gaussian_feature_bayes_factor(
                         lf,
-                        trk_norm,
                         obj.features.as_slice(),
-                        obj_norms[idx],
                         self.config.feature_concentration,
                     );
                     if self.config.use_motion_features {
@@ -537,14 +513,6 @@ impl BayesianTracker {
         }
 
         let obj_positions: Vec<[f64; 3]> = new_objects.iter().map(|o| [o.x, o.y, o.z]).collect();
-        let obj_norms: Vec<f64> = if self.config.use_visual_features {
-            new_objects
-                .iter()
-                .map(|o| feature_norm(o.features.as_slice()))
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
         let is_2d = self.volume.is_2d();
@@ -573,16 +541,14 @@ impl BayesianTracker {
                 return (1.0, None, Vec::new());
             }
 
-            let (last_features, trk_norm) = if self.config.use_visual_features {
+            let last_features = if self.config.use_visual_features {
                 if !trk.feature_ema.is_empty() {
-                    (Some(trk.feature_ema.as_slice()), trk.feature_ema_norm)
+                    Some(trk.feature_ema.as_slice())
                 } else {
-                    let f = trk.track.last().unwrap().features.as_slice();
-                    let n = feature_norm(f);
-                    (Some(f), n)
+                    Some(trk.track.last().unwrap().features.as_slice())
                 }
             } else {
-                (None, 0.0)
+                None
             };
 
             let mut sum_lambda = 0.0;
@@ -609,11 +575,9 @@ impl BayesianTracker {
                 }
 
                 if let Some(lf) = last_features {
-                    let ratio_visual = vmf_likelihood_ratio_fast(
+                    let ratio_visual = gaussian_feature_bayes_factor(
                         lf,
-                        trk_norm,
                         obj.features.as_slice(),
-                        obj_norms[idx],
                         self.config.feature_concentration,
                     );
                     if self.config.use_motion_features {

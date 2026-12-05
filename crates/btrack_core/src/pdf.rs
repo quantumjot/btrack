@@ -217,6 +217,58 @@ pub fn feature_norm(f: &[f64]) -> f64 {
     f.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }
 
+/// Computes a normalized Gaussian Bayesian likelihood ratio (Bayes factor) for
+/// standardized scalar features:
+/// `exp(kappa * (1.0 - mean_squared_diff(f1, f2)))`.
+///
+/// * Matching features (`mse < 1.0`) yield a Bayes factor `> 1.0` (evidence *for* linking),
+///   avoiding the systematic bias toward `lost` of unnormalized densities `<= 1.0`.
+/// * Neutral crossover at `mse == 1.0` yields `1.0`.
+/// * Mismatched features (`mse > 1.0`) yield `< 1.0` (evidence *against* linking).
+/// * Missing or mismatched-length features return `1.0` (neutral evidence).
+#[inline]
+pub fn gaussian_feature_bayes_factor(f1: &[f64], f2: &[f64], kappa: f64) -> f64 {
+    if f1.is_empty() || f2.is_empty() || f1.len() != f2.len() || kappa <= 0.0 {
+        return 1.0;
+    }
+
+    let sq_sum: f64 = f1
+        .iter()
+        .zip(f2.iter())
+        .map(|(&a, &b)| {
+            let d = a - b;
+            d * d
+        })
+        .sum();
+    let mse = sq_sum / (f1.len() as f64);
+    (kappa * (1.0 - mse)).exp()
+}
+
+/// Computes an isotropic Gaussian feature likelihood ratio:
+/// `exp(-kappa * mean_squared_diff(f1, f2))`.
+///
+/// * When features are identical, returns `1.0`.
+/// * When features are missing or mismatched in length, returns `1.0` (neutral evidence).
+/// * Dimension-invariant and free of the origin singularity of cosine/vMF similarity on
+///   zero-centered (e.g. z-scored) scalar features.
+#[inline]
+pub fn gaussian_feature_likelihood_ratio(f1: &[f64], f2: &[f64], kappa: f64) -> f64 {
+    if f1.is_empty() || f2.is_empty() || f1.len() != f2.len() || kappa <= 0.0 {
+        return 1.0;
+    }
+
+    let sq_sum: f64 = f1
+        .iter()
+        .zip(f2.iter())
+        .map(|(&a, &b)| {
+            let d = a - b;
+            d * d
+        })
+        .sum();
+    let mse = sq_sum / (f1.len() as f64);
+    (-kappa * mse).exp()
+}
+
 /// Computes the directional von Mises-Fisher (vMF) feature likelihood ratio with precomputed L2 norms:
 /// `exp(-kappa * (1.0 - cos_sim))`.
 ///
@@ -348,6 +400,34 @@ mod tests {
 
         let f4 = vec![0.0, 1.0, 0.0];
         assert!((cosine_similarity(&f1, &f4) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_gaussian_feature_likelihood_ratio() {
+        let f1 = [1.0, 0.0];
+        let f2 = [1.0, 0.0];
+        let f3 = [0.0, 1.0];
+        let kappa = 3.0;
+
+        // Identical -> 1.0
+        assert!((gaussian_feature_likelihood_ratio(&f1, &f2, kappa) - 1.0).abs() < 1e-12);
+        // Orthogonal unit vectors: mse = (1 + 1)/2 = 1.0 -> exp(-kappa)
+        assert!(
+            (gaussian_feature_likelihood_ratio(&f1, &f3, kappa) - (-kappa).exp()).abs() < 1e-12
+        );
+        // Near-origin sign flip (no origin singularity!)
+        let a = [0.05, -0.05];
+        let b = [-0.05, 0.05];
+        let near = gaussian_feature_likelihood_ratio(&a, &b, kappa);
+        assert!(near > 0.95, "Expected >0.95 near origin, got {near}");
+        // Empty -> 1.0
+        assert_eq!(gaussian_feature_likelihood_ratio(&[], &f1, kappa), 1.0);
+
+        // Bayes factor: identical -> exp(+kappa) > 1, mse=1 -> 1.0, mse=2 -> exp(-kappa) < 1
+        assert!((gaussian_feature_bayes_factor(&f1, &f2, kappa) - kappa.exp()).abs() < 1e-12);
+        assert!((gaussian_feature_bayes_factor(&f1, &f3, kappa) - 1.0).abs() < 1e-12);
+        assert!(gaussian_feature_bayes_factor(&[0.0, 0.0], &[2.0, 2.0], kappa) < 1.0);
+        assert_eq!(gaussian_feature_bayes_factor(&[], &f1, kappa), 1.0);
     }
 
     #[test]

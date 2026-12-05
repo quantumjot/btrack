@@ -3,7 +3,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::hypothesis::Hypothesis;
-use crate::pdf::cosine_similarity;
 use crate::tracklet::Tracklet;
 use crate::types::{HypothesisType, ObjectStateLabel, TrackObject};
 
@@ -220,14 +219,7 @@ impl TrackManager {
                         || prev_obj.label == ObjectStateLabel::Prometaphase as u32)
                         && curr_obj.label == ObjectStateLabel::Anaphase as u32;
 
-                    let visual_inversion = !prev_obj.features.is_empty()
-                        && prev_obj.features.len() == curr_obj.features.len()
-                        && cosine_similarity(
-                            prev_obj.features.as_slice(),
-                            curr_obj.features.as_slice(),
-                        ) < 0.25;
-
-                    if forbidden_mitosis || visual_inversion {
+                    if forbidden_mitosis {
                         split_points.push(i);
                     }
                 }

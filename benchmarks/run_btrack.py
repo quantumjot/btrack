@@ -31,11 +31,13 @@ def load_ctc_masks(seg_dir: Path) -> np.ndarray:
     return np.stack(frames, axis=0)
 
 
-def load_ctc_images(img_dir: Path) -> np.ndarray:
+def load_ctc_images(img_dir: Path, max_frames: int | None = None) -> np.ndarray:
     """Load sorted CTC raw intensity TIFs from a directory into a (T, [Z,] Y, X) array."""
     tif_files = sorted(img_dir.glob("*.tif")) + sorted(img_dir.glob("*.tiff"))
     if not tif_files:
         raise FileNotFoundError(f"No .tif/.tiff image files found in {img_dir}")
+    if max_frames is not None:
+        tif_files = tif_files[:max_frames]
     frames = [tifffile.imread(f) for f in tif_files]
     return np.stack(frames, axis=0)
 
@@ -253,11 +255,26 @@ def main() -> None:
         action="store_true",
         help="Adapt config spatial/motion scales automatically from detections via btrack.config.estimate_config",
     )
+    parser.add_argument(
+        "--standardize-features",
+        action="store_true",
+        help="Z-score standardize visual features across objects before vMF cosine similarity",
+    )
+    parser.add_argument(
+        "--feature-concentration",
+        type=float,
+        default=None,
+        help="Optional override for vMF feature_concentration (kappa)",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
     segmentation = load_ctc_masks(args.seg_dir)
-    intensity = load_ctc_images(args.img_dir) if args.img_dir else None
+    intensity = (
+        load_ctc_images(args.img_dir, max_frames=segmentation.shape[0])
+        if args.img_dir
+        else None
+    )
 
     scale_tuple: tuple[float, ...] | None = None
     if args.scale.strip():
@@ -269,7 +286,19 @@ def main() -> None:
         intensity_image=intensity,
         properties=tuple(feature_list),
         scale=scale_tuple,
+        use_weighted_centroid=False,
     )
+
+    if args.standardize_features and feature_list and objects:
+        for feat in feature_list:
+            vals = np.array([float(o.properties[feat]) for o in objects], dtype=np.float64)
+            finite = np.isfinite(vals)
+            mean = float(np.mean(vals[finite])) if np.any(finite) else 0.0
+            vals = np.where(finite, vals, mean)
+            std = float(np.std(vals))
+            inv_std = (1.0 / std) if std > 1e-9 else 1.0
+            for o, v in zip(objects, vals):
+                o.properties[feat] = float((v - mean) * inv_std)
 
     if args.shuffle_seed is not None:
         rng = np.random.default_rng(args.shuffle_seed)
@@ -314,6 +343,8 @@ def main() -> None:
             tracker.max_search_radius = args.max_search_radius
         if feature_list:
             tracker.features = feature_list
+            if args.feature_concentration is not None:
+                tracker.feature_concentration = args.feature_concentration
             tracker.tracking_updates = [
                 BayesianUpdateFeatures.MOTION,
                 BayesianUpdateFeatures.VISUAL,

@@ -2,7 +2,7 @@
 
 use crate::hyperbin::HypercubeBin;
 use crate::manager::TrackManager;
-use crate::pdf::vmf_likelihood_ratio_fast;
+use crate::pdf::gaussian_feature_bayes_factor;
 use crate::tracklet::Tracklet;
 use crate::types::{
     HypothesisType, ImagingVolume, ObjectStateLabel, DEFAULT_FEATURE_CONCENTRATION,
@@ -272,17 +272,15 @@ impl<'a> HypothesisEngine<'a> {
 
         let p_motion = (-d_eff * penalty / self.params.lambda_link - time_penalty).exp();
 
-        // Incorporate visual appearance similarity when both tracklets carry EMA features
-        // (returns 1.0 neutrally when features are absent).
-        let p_visual = vmf_likelihood_ratio_fast(
+        // Incorporate visual appearance Bayes factor when both tracklets carry EMA features
+        // (returns 1.0 neutrally when features are absent), clamped to valid probability <= 1.0.
+        let p_visual = gaussian_feature_bayes_factor(
             &trk1.feature_ema,
-            trk1.feature_ema_norm,
             &trk2.feature_ema,
-            trk2.feature_ema_norm,
             self.params.feature_concentration,
         );
 
-        p_motion * p_visual
+        (p_motion * p_visual).min(1.0)
     }
 
     fn p_branch(&self, trk: &Tracklet, c0: &Tracklet, c1: &Tracklet) -> f64 {
@@ -343,12 +341,10 @@ impl<'a> HypothesisEngine<'a> {
             0.0
         };
 
-        // Daughter appearance symmetry (1.0 neutrally when visual features are absent)
-        let daughter_visual = vmf_likelihood_ratio_fast(
+        // Daughter appearance symmetry Bayes factor (1.0 neutrally when visual features are absent)
+        let daughter_visual = gaussian_feature_bayes_factor(
             &c0.feature_ema,
-            c0.feature_ema_norm,
             &c1.feature_ema,
-            c1.feature_ema_norm,
             0.5 * self.params.feature_concentration,
         );
 
@@ -408,12 +404,13 @@ impl<'a> HypothesisEngine<'a> {
             }
         }
 
-        (-weight * daughter_angle / (2.0 * self.params.lambda_branch)
+        ((-weight * daughter_angle / (2.0 * self.params.lambda_branch)
             - dist_penalty
             - time_penalty
             - unlabeled_geom_penalty)
             .exp()
-            * daughter_visual
+            * daughter_visual)
+            .min(1.0)
     }
 
     /// Evaluates and generates all association hypotheses for tracks in the manager.

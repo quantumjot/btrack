@@ -62,11 +62,13 @@ class TrackerConfig(BaseModel):
         correspond to named features found in the properties of each
         `:py:class:btrack.btypes.PyTrackObject` in the dataset.
     feature_concentration : float, default = 3.0
-        The concentration parameter (kappa) for directional von Mises-Fisher (vMF)
-        feature likelihood during visual tracking updates. Controls feature tolerance.
+        The concentration parameter (kappa) for the normalized Gaussian visual
+        feature Bayes factor `exp(kappa * (1.0 - mse))` during visual tracking
+        updates. Controls visual feature selectivity (for z-scored scalar
+        features, values around `0.5`–`1.5` work well).
     tracking_updates : list
         A list of feature modalities to be used for tracking, such as MOTION
-        (Kalman filter spatial prediction) or VISUAL (directional appearance similarity).
+        (Kalman filter spatial prediction) or VISUAL (Gaussian appearance similarity).
         Must have at least one entry.
     enable_optimisation
         A flag which, if `False`, will report a warning to the user if they then
@@ -117,9 +119,6 @@ class TrackerConfig(BaseModel):
     model_config = {
         "arbitrary_types_allowed": True,
         "validate_assignment": True,
-        "json_encoders": {
-            np.ndarray: lambda x: x.ravel().tolist(),
-        },
     }
 
 
@@ -181,7 +180,7 @@ def save_config(filename: os.PathLike, cfg: TrackerConfig) -> None:
     """
 
     with open(filename, "w") as json_file:
-        json_data = json.loads(cfg.json())
+        json_data = json.loads(cfg.model_dump_json())
         json.dump(json_data, json_file, indent=2, separators=(",", ": "))
 
 

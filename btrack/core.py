@@ -68,9 +68,12 @@ class BayesianTracker:
     We assign new observations to the growing tracklets (linking) by evaluating
     the posterior probability of each potential linkage using a closed-form
     symmetric joint categorical Bayesian update across all candidate objects [2]_.
-    When visual features are enabled, visual similarity is modeled via directional
-    density likelihood ratios (von Mises-Fisher exponential cosine kernel).
+    When visual features are enabled, visual similarity is modeled via a
+    normalized Gaussian Bayes factor (`exp(kappa * (1.0 - mse))`).
     The best linkages are those with the highest posterior probability.
+    Configurations can be calibrated for anisotropic voxel spacing or arbitrary
+    motility scales via :py:func:`btrack.config.scale_config` and
+    :py:func:`btrack.config.estimate_config`.
 
     Data can be passed in in the following formats:
 
@@ -186,7 +189,7 @@ class BayesianTracker:
         self._config = configuration
 
         # set all configuration options using setattr
-        for attr in configuration.__fields__:
+        for attr in type(configuration).model_fields:
             setattr(self, attr, getattr(configuration, attr))
 
         self._initialised = True
@@ -204,7 +207,7 @@ class BayesianTracker:
         if not attr.startswith("_") and self.configuration.verbose:
             logger.info(f"Setting {attr} -> {value}")
 
-        if attr in config.TrackerConfig.__fields__:
+        if attr in config.TrackerConfig.model_fields:
             setattr(self.configuration, attr, value)
         else:
             object.__setattr__(self, attr, value)
@@ -504,7 +507,7 @@ class BayesianTracker:
             logger.info(
                 f" - Found {self.n_tracks} tracks in "
                 f"{1 + self._frame_range[1]} frames "
-                f"(in {stats.t_total_time}s)"
+                f"(in {stats.t_total_time / 1000.0:.3f}s)"
             )
             logger.info(
                 f" - Inserted {self.n_dummies} dummy objects to fill tracking gaps"
@@ -543,7 +546,8 @@ class BayesianTracker:
         Parameters
         ----------
         options : dict
-            A set of options to be used by GLPK during convex optimization.
+            Optional solver options passed to the Rust MILP optimizer
+            (e.g. ``{"tm_lim": 60_000}``).
 
         Returns
         -------

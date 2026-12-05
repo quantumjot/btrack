@@ -357,7 +357,10 @@ def update_segmentation(
     )
 
     coords_arr = np.concatenate(
-        [track.to_array()[~np.array(track.dummy), :].astype(int) for track in tracks]
+        [
+            np.nan_to_num(track.to_array()[~np.array(track.dummy), :]).astype(int)
+            for track in tracks
+        ]
     )
 
     scale = tuple([1.0] * (segmentation.ndim - 1)) if scale is None else scale

@@ -248,6 +248,11 @@ def main() -> None:
         default="",
         help="Optional comma-separated spatial scale in (Z,Y,X) or (Y,X) order for anisotropic data (e.g. 11.11,1.0,1.0)",
     )
+    parser.add_argument(
+        "--auto-config",
+        action="store_true",
+        help="Adapt config spatial/motion scales automatically from detections via btrack.config.estimate_config",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -294,7 +299,9 @@ def main() -> None:
 
     with btrack.BayesianTracker(verbose=False) as tracker:
         cfg = btrack.config.load_config(str(args.config))
-        if scale_tuple is not None and hasattr(btrack.config, "scale_config"):
+        if args.auto_config and hasattr(btrack.config, "estimate_config"):
+            cfg = btrack.config.estimate_config(objects, base_config=cfg, scale=scale_tuple)
+        elif scale_tuple is not None and hasattr(btrack.config, "scale_config"):
             cfg = btrack.config.scale_config(cfg, scale_tuple)
         tracker.configure(cfg)
         tracker.volume = volume

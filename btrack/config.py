@@ -234,3 +234,145 @@ def scale_config(
     scaled.motion_model.R = R
     scaled.motion_model.P = P
     return scaled
+
+
+def estimate_config(
+    objects: list,
+    base_config: TrackerConfig | None = None,
+    scale: tuple[float, ...] | None = None,
+    max_frame_pairs: int = 60,
+) -> TrackerConfig:
+    """Estimate a scale-adapted `TrackerConfig` directly from object localizations.
+
+    Uses mutual nearest-neighbor inter-frame displacements (`t -> t+1`) to measure
+    characteristic cell motility (`d_step_90`) and intra-frame nearest-neighbor
+    distances (`d_nn`) to measure crowding / cell size, then scales the Kalman
+    covariances (`P`, `Q`, `R`), `accuracy`, `max_search_radius`, and hypothesis
+    spatial scales (`dist_thresh`, `lambda_link`, `lambda_branch`, `theta_dist`,
+    `lambda_dist`) proportionally.
+
+    Parameters
+    ----------
+    objects : list[PyTrackObject]
+        Localized detections (e.g. from `segmentation_to_objects`).
+    base_config : TrackerConfig, optional
+        Base configuration to adapt. Defaults to the bundled `cell_config()`.
+    scale : tuple[float, ...], optional
+        Optional voxel scale `(Z, Y, X)` or `(Y, X)` passed to `segmentation_to_objects`.
+        If provided, anisotropic quantization noise is also applied via `scale_config`.
+    max_frame_pairs : int, default=60
+        Maximum number of consecutive frame pairs sampled for speed on long movies.
+
+    Returns
+    -------
+    estimated_cfg : TrackerConfig
+        A new, inspectable `TrackerConfig` adapted to the spatial and motion scale of `objects`.
+    """
+    import copy
+    from scipy.spatial import cKDTree
+
+    if base_config is None:
+        from btrack import datasets
+
+        cfg = load_config(datasets.cell_config())
+    else:
+        cfg = copy.deepcopy(base_config)
+
+    if not objects:
+        return scale_config(cfg, scale) if scale is not None else cfg
+
+    by_frame: dict[int, list[tuple[float, float, float]]] = {}
+    for obj in objects:
+        by_frame.setdefault(int(obj.t), []).append(
+            (float(obj.x), float(obj.y), float(obj.z))
+        )
+
+    frames = sorted(by_frame.keys())
+    if len(frames) < 2:
+        return scale_config(cfg, scale) if scale is not None else cfg
+
+    # Detect 2D vs 3D from z spread
+    all_z = [p[2] for pts in by_frame.values() for p in pts]
+    is_3d = (max(all_z) - min(all_z)) > 1e-6
+
+    consec_pairs = [
+        (frames[i], frames[i + 1])
+        for i in range(len(frames) - 1)
+        if frames[i + 1] == frames[i] + 1
+    ]
+    if not consec_pairs:
+        return scale_config(cfg, scale) if scale is not None else cfg
+
+    if len(consec_pairs) > max_frame_pairs:
+        idx = np.linspace(0, len(consec_pairs) - 1, max_frame_pairs, dtype=int)
+        consec_pairs = [consec_pairs[i] for i in idx]
+
+    step_dists: list[float] = []
+    nn_dists: list[float] = []
+
+    for t0, t1 in consec_pairs:
+        pts0 = np.asarray(by_frame[t0], dtype=np.float64)
+        pts1 = np.asarray(by_frame[t1], dtype=np.float64)
+        if not is_3d:
+            pts0 = pts0[:, :2]
+            pts1 = pts1[:, :2]
+
+        tree0 = cKDTree(pts0)
+        tree1 = cKDTree(pts1)
+
+        if len(pts0) >= 2:
+            d_intra, _ = tree0.query(pts0, k=2)
+            nn_dists.extend(d_intra[:, 1].tolist())
+
+        # Mutual nearest neighbors between t0 and t1 reject appearing/disappearing cells
+        d_fwd, idx_fwd = tree1.query(pts0, k=1)
+        _, idx_bwd = tree0.query(pts1, k=1)
+        for i, j in enumerate(idx_fwd):
+            if idx_bwd[j] == i:
+                step_dists.append(float(d_fwd[i]))
+
+    if not step_dists:
+        return scale_config(cfg, scale) if scale is not None else cfg
+
+    d_step_95 = float(np.percentile(step_dists, 95))
+    d_nn = float(np.median(nn_dists)) if nn_dists else float("inf")
+
+    # Reference default cell_config assumes ~8 px p95 step and ~45 px cell spacing.
+    # Floor s_motion by a fraction of intra-frame spacing d_nn so slow-moving dense cells
+    # never collapse Q/accuracy below centroid-jitter scale (remaining 100% unit-invariant).
+    s_step = d_step_95 / 8.0
+    if np.isfinite(d_nn) and d_nn > 0.0:
+        s_floor = min(0.25 * d_nn / 6.0, 2.0 * s_step) if s_step > 0.0 else 0.25 * d_nn / 6.0
+        s_motion = max(s_step, s_floor, 1e-4)
+        # Allow larger division/linking reach for large whole cells (e.g. DIC) without
+        # exceeding intra-frame spacing on sparse fast datasets
+        s_div = max(s_motion, min(d_nn / 45.0, 2.5 * s_motion))
+        max_acc = 0.35 * d_nn
+    else:
+        s_motion = max(s_step, 1e-4)
+        s_div = s_motion
+        max_acc = float("inf")
+
+    if cfg.motion_model is not None:
+        mm = cfg.motion_model
+        mm.accuracy = float(min(mm.accuracy * s_motion, max_acc))
+        s2 = s_motion * s_motion
+        mm.Q = np.array(mm.Q, dtype=np.float64) * s2
+        mm.P = np.array(mm.P, dtype=np.float64) * s2
+        mm.R = np.array(mm.R, dtype=np.float64) * s2
+
+    if cfg.hypothesis_model is not None:
+        hm = cfg.hypothesis_model
+        hm.dist_thresh = float(hm.dist_thresh * s_div)
+        hm.lambda_link = float(hm.lambda_link * s_motion)
+        hm.lambda_branch = float(hm.lambda_branch * s_div)
+        hm.theta_dist = float(hm.theta_dist * s_div)
+        hm.lambda_dist = float(hm.lambda_dist * s_div)
+
+    dist_t = cfg.hypothesis_model.dist_thresh if cfg.hypothesis_model else 40.0 * s_div
+    cfg.max_search_radius = float(max(cfg.max_search_radius * s_motion, 2.5 * dist_t))
+
+    if scale is not None:
+        cfg = scale_config(cfg, scale)
+
+    return cfg

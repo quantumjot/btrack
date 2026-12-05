@@ -232,7 +232,9 @@ impl<'a> HypothesisEngine<'a> {
                     let v1_speed = v1.norm();
                     let disp = cand_pos - last_o.position();
                     let disp_norm = disp.norm();
-                    if v1_speed > 3.5 && disp_norm > 1.0 {
+                    let speed_thresh = 0.35 * self.params.lambda_link.max(1e-6);
+                    let disp_thresh = 0.1 * self.params.lambda_link.max(1e-6);
+                    if v1_speed > speed_thresh && disp_norm > disp_thresh {
                         let cos_vel = disp.dot(&v1) / (disp_norm * v1_speed);
                         if cos_vel < -0.5 {
                             reversed_fast = true;
@@ -293,12 +295,13 @@ impl<'a> HypothesisEngine<'a> {
         let mid_pos = 0.5 * (p0 + p1);
 
         // Galilean-invariant mother reference: apply damped Kalman drift extrapolation only
-        // when the mother has substantial directed drift (> 4 px/frame) so collective sheet
-        // migration is compensated without perturbing stationary cells.
+        // when the mother has substantial directed drift (> 10% of dist_thresh per frame) so
+        // collective sheet migration is compensated without perturbing stationary cells.
         let static_ref = parent_last.position();
+        let drift_thresh = 0.1 * self.params.dist_thresh.max(1e-6);
         let ref_pos = if trk.length() >= 3 {
             let pred1 = trk.motion_model.predict_position_after(1);
-            if (pred1 - static_ref).norm() > 4.0 {
+            if (pred1 - static_ref).norm() > drift_thresh {
                 let drift_ref = 0.5 * static_ref + 0.5 * pred1;
                 if (mid_pos - drift_ref).norm() < (mid_pos - static_ref).norm() {
                     drift_ref
@@ -377,26 +380,31 @@ impl<'a> HypothesisEngine<'a> {
 
         // When no mitotic state labels are present, penalize strictly non-mitotic geometries
         // (same-side `dot_product > 0`, extreme radial asymmetry `ratio > 4.0`, off-center
-        // midpoint `mid_dist > 0.75 * r_max`, or multi-frame asynchronous births) so noisy
-        // interior fragments are not falsely merged as divisions, while leaving all plausible
-        // opposing divisions (`dot_product <= 0.0`, `ratio <= 4.0`) completely unpenalized.
+        // midpoint `mid_dist > 0.75 * r_max`, or multi-frame asynchronous births) scaled
+        // relative to the config's interior `InitLazy` cost (`theta_dist / lambda_dist`),
+        // while leaving all plausible opposing divisions (`dot_product <= 0.0`, `ratio <= 4.0`)
+        // completely unpenalized.
         let mut unlabeled_geom_penalty = 0.0;
         if unlabeled {
+            let lazy_cost = self.params.theta_dist / self.params.lambda_dist.max(1e-6);
+            let lazy_scale = (lazy_cost / 4.0).clamp(0.5, 2.5);
+            let min_step = 0.025 * self.params.dist_thresh.max(1e-6);
+
             if dot_product > 0.0 {
-                unlabeled_geom_penalty += 3.5 * dot_product;
+                unlabeled_geom_penalty += 3.5 * lazy_scale * dot_product;
             }
             let r_max = norm_c0.max(norm_c1);
-            let r_min = norm_c0.min(norm_c1).max(1.0);
+            let r_min = norm_c0.min(norm_c1).max(min_step);
             let ratio = r_max / r_min;
             if ratio > 4.0 {
-                unlabeled_geom_penalty += 1.5 * (ratio - 4.0).min(4.0);
+                unlabeled_geom_penalty += 1.5 * lazy_scale * (ratio - 4.0).min(4.0);
             }
-            if r_max > 1.0 && mid_dist > 0.75 * r_max {
-                unlabeled_geom_penalty += 3.0 * ((mid_dist / r_max) - 0.75);
+            if r_max > min_step && mid_dist > 0.75 * r_max {
+                unlabeled_geom_penalty += 3.0 * lazy_scale * ((mid_dist / r_max) - 0.75);
             }
             let async_dt = (dt_c0 - dt_c1).abs();
             if async_dt > 1.0 {
-                unlabeled_geom_penalty += 2.5 * (async_dt - 1.0);
+                unlabeled_geom_penalty += 2.5 * lazy_scale * (async_dt - 1.0);
             }
         }
 
@@ -735,5 +743,54 @@ mod tests {
         let engine = HypothesisEngine::new(HypothesisParams::default(), &vol, (0, 10));
 
         assert!(engine.p_link(&t1, &t2_same, 5.0, 1.0) > engine.p_link(&t1, &t2_diff, 5.0, 1.0));
+    }
+
+    #[test]
+    fn test_scale_invariance_submicron_division() {
+        // Verify that scaling all coordinates and spatial config parameters by 1e-3
+        // (e.g. pixels -> millimeters/sub-microns) produces identical geometric splitting
+        // and branch hypothesis generation.
+        let run_at_scale = |s: f64| {
+            let mm = dummy_motion_model();
+            let mut mgr = TrackManager::new();
+
+            // Mother at 50*s greedily linked to daughter 1 at 60*s -> 62*s
+            let mut mother = Tracklet::new(1, TrackObject::new(1, 50.0 * s, 50.0 * s, 0.0, 0), 5, mm.clone());
+            mother.append(TrackObject::new(2, 60.0 * s, 50.0 * s, 0.0, 1), false);
+            mother.append(TrackObject::new(3, 62.0 * s, 50.0 * s, 0.0, 2), false);
+            mgr.push_track(mother);
+
+            // Daughter 2 on opposite side at 40*s -> 38*s
+            let mut d2 = Tracklet::new(2, TrackObject::new(4, 40.0 * s, 50.0 * s, 0.0, 1), 5, mm);
+            d2.append(TrackObject::new(5, 38.0 * s, 50.0 * s, 0.0, 2), false);
+            mgr.push_track(d2);
+
+            let vol = ImagingVolume::new((0.0, 100.0 * s), (0.0, 100.0 * s), (0.0, 0.0));
+            let mut params = HypothesisParams::default();
+            params.dist_thresh *= s;
+            params.theta_dist *= s;
+            params.lambda_dist *= s;
+            params.lambda_link *= s;
+            params.lambda_branch *= s;
+
+            let mut engine = HypothesisEngine::new(params, &vol, (0, 5));
+            let hyps = engine.create(&mut mgr);
+            let branch_hyps: Vec<&Hypothesis> = hyps
+                .iter()
+                .filter(|h| h.hypothesis_type == HypothesisType::Branch)
+                .collect();
+            (mgr.num_tracks(), branch_hyps.len(), branch_hyps[0].probability)
+        };
+
+        let (n_px, nb_px, p_px) = run_at_scale(1.0);
+        let (n_mm, nb_mm, p_mm) = run_at_scale(1e-3);
+
+        assert_eq!(n_px, 3, "Mother should split at pixel scale");
+        assert_eq!(n_mm, n_px, "Mother should split identically at 1e-3 scale");
+        assert_eq!(nb_mm, nb_px, "Branch hypothesis count should be scale-invariant");
+        assert!(
+            (p_px - p_mm).abs() < 1e-3,
+            "Branch log-likelihood should remain consistent across scales: px={p_px}, mm={p_mm}"
+        );
     }
 }

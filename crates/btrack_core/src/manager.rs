@@ -377,12 +377,14 @@ impl TrackManager {
                 let d1_pos = curr_obj.position();
 
                 // Evaluate static mother position, plus drift-compensated position only when
-                // the mother has substantial directed drift (> 4 px/frame) so Brownian jiggle
-                // in dense stationary monolayers does not create false splits.
+                // the mother has substantial directed drift (> 10% of dist_thresh per frame)
+                // so Brownian jiggle in dense stationary monolayers does not create false splits.
+                let min_step = 0.025 * dist_thresh;
+                let drift_thresh = 0.1 * dist_thresh;
                 let mut refs = vec![m_static];
                 if let Some(i2) = prev2_i {
                     let v_pre = m_static - m_trk.track[i2].position();
-                    if v_pre.norm() > 4.0 {
+                    if v_pre.norm() > drift_thresh {
                         refs.push(m_static + 0.5 * v_pre);
                     }
                 }
@@ -393,7 +395,7 @@ impl TrackManager {
                     let r1 = v1.norm();
                     let r2 = v2.norm();
 
-                    if r1 <= 1.0 || r2 <= 1.0 || r1 > dist_thresh || r2 > dist_thresh {
+                    if r1 <= min_step || r2 <= min_step || r1 > dist_thresh || r2 > dist_thresh {
                         continue;
                     }
 

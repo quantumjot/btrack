@@ -34,7 +34,7 @@ pub struct ObjectBin {
 impl ObjectBin {
     pub fn new(bin_size_xyz: f64, _bin_size_t: f64) -> Self {
         Self {
-            bin_size_xyz: bin_size_xyz.max(1.0),
+            bin_size_xyz: bin_size_xyz.max(1e-6),
             cube: HashMap::new(),
         }
     }
@@ -88,8 +88,8 @@ pub struct HypercubeBin<T: Clone> {
 impl<T: Clone> HypercubeBin<T> {
     pub fn new(bin_size_xyz: f64, bin_size_t: f64) -> Self {
         Self {
-            bin_size_xyz: bin_size_xyz.max(1.0),
-            bin_size_t: bin_size_t.max(1.0),
+            bin_size_xyz: bin_size_xyz.max(1e-6),
+            bin_size_t: bin_size_t.max(1e-6),
             cube: HashMap::new(),
         }
     }

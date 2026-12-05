@@ -112,3 +112,22 @@ def test_config_tracker(get_cfg):
     with btrack.BayesianTracker() as tracker:
         tracker.configure(cfg)
         _validate_config(tracker, cfg_dict)
+
+
+def test_scale_config_anisotropic_z():
+    """Test that scale_config increases Z measurement noise for anisotropic 3D data
+    without mutating the original config or isotropic XY axes."""
+    base = btrack.config.load_config(CONFIG_FILE)
+    orig_r = base.motion_model.R.copy()
+
+    scaled = btrack.config.scale_config(base, (11.11, 1.0, 1.0))
+
+    # Original config must not be mutated
+    np.testing.assert_array_equal(base.motion_model.R, orig_r)
+    # XY axes remain untouched
+    assert scaled.motion_model.R[0, 0] == orig_r[0, 0]
+    assert scaled.motion_model.R[1, 1] == orig_r[1, 1]
+    # Z axis reflects (0.5 * 11.11)^2 quantization variance
+    expected_rz = (0.5 * 11.11) ** 2
+    assert np.isclose(scaled.motion_model.R[2, 2], expected_rz)
+    assert scaled.motion_model.P[2, 2] >= expected_rz

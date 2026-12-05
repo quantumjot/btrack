@@ -183,3 +183,54 @@ def save_config(filename: os.PathLike, cfg: TrackerConfig) -> None:
     with open(filename, "w") as json_file:
         json_data = json.loads(cfg.json())
         json.dump(json_data, json_file, indent=2, separators=(",", ": "))
+
+
+def scale_config(
+    cfg: TrackerConfig,
+    scale: tuple[float, ...],
+) -> TrackerConfig:
+    """Return a copy of `cfg` with anisotropic measurement noise `R` and initial
+    covariance `P` calibrated for voxel-scaled coordinates.
+
+    When anisotropic 3D (or 2D) segmentations are scaled via
+    `segmentation_to_objects(..., scale=(sz, sy, sx))`, discrete slice quantization
+    along coarsely sampled axes (e.g. thick Z-slices) scales proportionally with
+    `scale`. Adjusting `R[axis, axis]` to at least `(0.5 * s_axis) ** 2` prevents
+    1-slice quantization jitter from falsely breaking Stage-1 Kalman tracks while
+    preserving isotropic axes untouched.
+
+    Parameters
+    ----------
+    cfg : TrackerConfig
+        Base tracker configuration (not mutated in-place).
+    scale : tuple[float, ...]
+        Spatial scale in `(Z, Y, X)` order for 3D or `(Y, X)` order for 2D,
+        matching `btrack.utils.segmentation_to_objects(scale=...)`.
+
+    Returns
+    -------
+    scaled_cfg : TrackerConfig
+        Deep-copied configuration with calibrated `motion_model.R` and `P`.
+    """
+    import copy
+
+    scaled = copy.deepcopy(cfg)
+    if scaled.motion_model is None or not scale:
+        return scaled
+
+    # Convert (Z, Y, X) or (Y, X) to (X, Y[, Z]) to match MotionModel matrix axes
+    xyz_scale = list(scale[::-1])
+    R = np.array(scaled.motion_model.R, dtype=np.float64, copy=True)
+    P = np.array(scaled.motion_model.P, dtype=np.float64, copy=True)
+
+    for axis, s_val in enumerate(xyz_scale[: R.shape[0]]):
+        if s_val > 0.0:
+            quant_var = (0.5 * float(s_val)) ** 2
+            if R[axis, axis] < quant_var:
+                R[axis, axis] = quant_var
+            if axis < P.shape[0] and P[axis, axis] < R[axis, axis]:
+                P[axis, axis] = R[axis, axis]
+
+    scaled.motion_model.R = R
+    scaled.motion_model.P = P
+    return scaled

@@ -43,6 +43,7 @@ def load_ctc_images(img_dir: Path) -> np.ndarray:
 def relabel_ctc_masks(
     segmentation: np.ndarray,
     tracks: list,
+    scale: tuple[float, ...] | None = None,
 ) -> tuple[np.ndarray, list[tuple[int, int, int, int]]]:
     """Relabel segmentation masks with btrack track IDs and build CTC `res_track.txt` rows.
 
@@ -77,13 +78,15 @@ def relabel_ctc_masks(
             if t < 0 or t >= n_frames:
                 continue
             if ndim == 2:
-                y = int(np.clip(round(float(trk.y[i])), 0, segmentation.shape[1] - 1))
-                x = int(np.clip(round(float(trk.x[i])), 0, segmentation.shape[2] - 1))
+                sy, sx = scale if scale is not None else (1.0, 1.0)
+                y = int(np.clip(round(float(trk.y[i]) / sy), 0, segmentation.shape[1] - 1))
+                x = int(np.clip(round(float(trk.x[i]) / sx), 0, segmentation.shape[2] - 1))
                 orig_lbl = int(segmentation[t, y, x])
             else:
-                z = int(np.clip(round(float(trk.z[i])), 0, segmentation.shape[1] - 1))
-                y = int(np.clip(round(float(trk.y[i])), 0, segmentation.shape[2] - 1))
-                x = int(np.clip(round(float(trk.x[i])), 0, segmentation.shape[3] - 1))
+                sz, sy, sx = scale if scale is not None else (1.0, 1.0, 1.0)
+                z = int(np.clip(round(float(trk.z[i]) / sz), 0, segmentation.shape[1] - 1))
+                y = int(np.clip(round(float(trk.y[i]) / sy), 0, segmentation.shape[2] - 1))
+                x = int(np.clip(round(float(trk.x[i]) / sx), 0, segmentation.shape[3] - 1))
                 orig_lbl = int(segmentation[t, z, y, x])
 
             if orig_lbl > 0:
@@ -239,17 +242,28 @@ def main() -> None:
         default=None,
         help="Optional override for max_search_radius",
     )
+    parser.add_argument(
+        "--scale",
+        type=str,
+        default="",
+        help="Optional comma-separated spatial scale in (Z,Y,X) or (Y,X) order for anisotropic data (e.g. 11.11,1.0,1.0)",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
     segmentation = load_ctc_masks(args.seg_dir)
     intensity = load_ctc_images(args.img_dir) if args.img_dir else None
 
+    scale_tuple: tuple[float, ...] | None = None
+    if args.scale.strip():
+        scale_tuple = tuple(float(s.strip()) for s in args.scale.split(",") if s.strip())
+
     feature_list = [f.strip() for f in args.features.split(",") if f.strip()]
     objects = btrack.utils.segmentation_to_objects(
         segmentation,
         intensity_image=intensity,
         properties=tuple(feature_list),
+        scale=scale_tuple,
     )
 
     if args.shuffle_seed is not None:
@@ -268,16 +282,21 @@ def main() -> None:
 
     # Derive volume from segmentation shape: (T, [Z,] Y, X) -> [(0, X), (0, Y), (0, Z)]
     if segmentation.ndim == 3:
-        volume = ((0, segmentation.shape[2]), (0, segmentation.shape[1]))
+        sy, sx = scale_tuple if scale_tuple is not None else (1.0, 1.0)
+        volume = ((0, segmentation.shape[2] * sx), (0, segmentation.shape[1] * sy))
     else:
+        sz, sy, sx = scale_tuple if scale_tuple is not None else (1.0, 1.0, 1.0)
         volume = (
-            (0, segmentation.shape[3]),
-            (0, segmentation.shape[2]),
-            (0, segmentation.shape[1]),
+            (0, segmentation.shape[3] * sx),
+            (0, segmentation.shape[2] * sy),
+            (0, segmentation.shape[1] * sz),
         )
 
     with btrack.BayesianTracker(verbose=False) as tracker:
-        tracker.configure(str(args.config))
+        cfg = btrack.config.load_config(str(args.config))
+        if scale_tuple is not None and hasattr(btrack.config, "scale_config"):
+            cfg = btrack.config.scale_config(cfg, scale_tuple)
+        tracker.configure(cfg)
         tracker.volume = volume
         tracker.update_method = (
             BayesianUpdates.APPROXIMATE
@@ -307,7 +326,7 @@ def main() -> None:
         tracks = tracker.tracks
         n_final_tracks = len(tracks)
 
-    relabeled, ctc_rows = relabel_ctc_masks(segmentation, tracks)
+    relabeled, ctc_rows = relabel_ctc_masks(segmentation, tracks, scale=scale_tuple)
     write_ctc_output(args.out_dir, relabeled, ctc_rows)
 
     telemetry = {

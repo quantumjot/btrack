@@ -15,6 +15,7 @@ from typing import Union
 import numpy as np
 import numpy.typing as npt
 import pytest
+
 try:
     from qtpy import QtWidgets
 except ImportError:

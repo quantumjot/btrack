@@ -22,8 +22,8 @@ import logging
 import os
 from pathlib import Path
 
-import numpy as np
 import _btrack_core
+import numpy as np
 
 # get the logger instance
 logger = logging.getLogger(__name__)
@@ -32,7 +32,10 @@ logger = logging.getLogger(__name__)
 class RustLibraryWrapper:
     """Wrapper interfacing with the pure Rust `btrack_core` backend."""
 
-    def new_interface(self, verbose: bool = True) -> _btrack_core.BayesianTracker:
+    def new_interface(
+        self,
+        verbose: bool = True,  # noqa: FBT001, FBT002
+    ) -> _btrack_core.BayesianTracker:
         return _btrack_core.BayesianTracker(verbose=bool(verbose))
 
     def del_interface(self, engine: _btrack_core.BayesianTracker) -> None:
@@ -41,19 +44,25 @@ class RustLibraryWrapper:
     def set_update_mode(self, engine: _btrack_core.BayesianTracker, mode: int) -> None:
         engine.set_update_mode(int(mode))
 
-    def set_update_features(self, engine: _btrack_core.BayesianTracker, features: int) -> None:
+    def set_update_features(
+        self, engine: _btrack_core.BayesianTracker, features: int
+    ) -> None:
         engine.set_update_features(int(features))
 
     def set_feature_concentration(
         self, engine: _btrack_core.BayesianTracker, kappa: float
     ) -> None:
-        """Set the concentration parameter kappa for the Gaussian visual feature Bayes factor."""
+        """Set concentration parameter kappa for the Gaussian visual Bayes factor."""
         engine.set_feature_concentration(float(kappa))
 
-    def set_store_candidate_graph(self, engine: _btrack_core.BayesianTracker, store_graph: bool) -> None:
+    def set_store_candidate_graph(
+        self,
+        engine: _btrack_core.BayesianTracker,
+        store_graph: bool,  # noqa: FBT001
+    ) -> None:
         engine.set_store_candidate_graph(bool(store_graph))
 
-    def motion(
+    def motion(  # noqa: PLR0913
         self,
         engine: _btrack_core.BayesianTracker,
         measurements: int,
@@ -93,13 +102,19 @@ class RustLibraryWrapper:
         # ObjectModel support (stubbed in C++ core)
         pass
 
-    def max_search_radius(self, engine: _btrack_core.BayesianTracker, max_search_radius: float) -> None:
+    def max_search_radius(
+        self, engine: _btrack_core.BayesianTracker, max_search_radius: float
+    ) -> None:
         engine.set_max_search_radius(float(max_search_radius))
 
-    def append(self, engine: _btrack_core.BayesianTracker, obj: btypes.PyTrackObject) -> None:
+    def append(
+        self, engine: _btrack_core.BayesianTracker, obj: btypes.PyTrackObject
+    ) -> None:
         engine.append(obj)
 
-    def append_batch(self, engine: _btrack_core.BayesianTracker, objects: list[btypes.PyTrackObject]) -> None:
+    def append_batch(
+        self, engine: _btrack_core.BayesianTracker, objects: list[btypes.PyTrackObject]
+    ) -> None:
         engine.append_batch(objects)
 
     def track(self, engine: _btrack_core.BayesianTracker) -> btypes.PyTrackingInfo:
@@ -118,7 +133,9 @@ class RustLibraryWrapper:
             complete=info.complete,
         )
 
-    def step(self, engine: _btrack_core.BayesianTracker, n_steps: int = 1) -> btypes.PyTrackingInfo:
+    def step(
+        self, engine: _btrack_core.BayesianTracker, n_steps: int = 1
+    ) -> btypes.PyTrackingInfo:
         info = engine.step(int(n_steps))
         return btypes.PyTrackingInfo(
             error=info.error,
@@ -137,17 +154,21 @@ class RustLibraryWrapper:
     def track_length(self, engine: _btrack_core.BayesianTracker, idx: int) -> int:
         return engine.track_length(int(idx))
 
-    def get(self, engine: _btrack_core.BayesianTracker, out_arr: np.ndarray, idx: int) -> int:
+    def get(
+        self, engine: _btrack_core.BayesianTracker, out_arr: np.ndarray, idx: int
+    ) -> int:
         pos = engine.get_positions(int(idx))
-        out_arr[:len(pos)] = pos
+        out_arr[: len(pos)] = pos
         return len(pos)
 
     def get_ID(self, engine: _btrack_core.BayesianTracker, idx: int) -> int:
         return engine.get_id(int(idx))
 
-    def get_refs(self, engine: _btrack_core.BayesianTracker, refs: np.ndarray, idx: int) -> int:
+    def get_refs(
+        self, engine: _btrack_core.BayesianTracker, refs: np.ndarray, idx: int
+    ) -> int:
         r = engine.get_refs(int(idx))
-        refs[:len(r)] = r
+        refs[: len(r)] = r
         return len(r)
 
     def get_parent(self, engine: _btrack_core.BayesianTracker, idx: int) -> int:
@@ -156,7 +177,9 @@ class RustLibraryWrapper:
     def get_root(self, engine: _btrack_core.BayesianTracker, idx: int) -> int:
         return engine.get_root(int(idx))
 
-    def get_children(self, engine: _btrack_core.BayesianTracker, children: np.ndarray, idx: int) -> int:
+    def get_children(
+        self, engine: _btrack_core.BayesianTracker, children: np.ndarray, idx: int
+    ) -> int:
         c1, c2 = engine.get_children(int(idx))
         children[0] = c1
         children[1] = c2
@@ -168,35 +191,49 @@ class RustLibraryWrapper:
     def get_generation(self, engine: _btrack_core.BayesianTracker, idx: int) -> int:
         return engine.get_generation(int(idx))
 
-    def get_kalman_mu(self, engine: _btrack_core.BayesianTracker, kal_mu: np.ndarray, idx: int) -> int:
+    def get_kalman_mu(
+        self, engine: _btrack_core.BayesianTracker, kal_mu: np.ndarray, idx: int
+    ) -> int:
         mu = engine.get_kalman_mu(int(idx))
-        kal_mu[:len(mu), :mu.shape[1]] = mu
+        kal_mu[: len(mu), : mu.shape[1]] = mu
         return len(mu)
 
-    def get_kalman_covar(self, engine: _btrack_core.BayesianTracker, kal_cov: np.ndarray, idx: int) -> int:
+    def get_kalman_covar(
+        self, engine: _btrack_core.BayesianTracker, kal_cov: np.ndarray, idx: int
+    ) -> int:
         cov = engine.get_kalman_covar(int(idx))
-        kal_cov[:len(cov), :cov.shape[1]] = cov
+        kal_cov[: len(cov), : cov.shape[1]] = cov
         return len(cov)
 
-    def get_kalman_pred(self, engine: _btrack_core.BayesianTracker, kal_pred: np.ndarray, idx: int) -> int:
+    def get_kalman_pred(
+        self, engine: _btrack_core.BayesianTracker, kal_pred: np.ndarray, idx: int
+    ) -> int:
         pred = engine.get_kalman_pred(int(idx))
-        kal_pred[:len(pred), :pred.shape[1]] = pred
+        kal_pred[: len(pred), : pred.shape[1]] = pred
         return len(pred)
 
-    def get_label(self, engine: _btrack_core.BayesianTracker, label_arr: np.ndarray, idx: int) -> int:
+    def get_label(
+        self, engine: _btrack_core.BayesianTracker, label_arr: np.ndarray, idx: int
+    ) -> int:
         lbl = engine.get_label(int(idx))
-        label_arr[:len(lbl), :lbl.shape[1]] = lbl
+        label_arr[: len(lbl), : lbl.shape[1]] = lbl
         return len(lbl)
 
-    def get_volume(self, engine: _btrack_core.BayesianTracker, vol_arr: np.ndarray) -> None:
+    def get_volume(
+        self, engine: _btrack_core.BayesianTracker, vol_arr: np.ndarray
+    ) -> None:
         v = engine.get_volume()
-        vol_arr.flat[:len(v)] = v
+        vol_arr.flat[: len(v)] = v
 
-    def set_volume(self, engine: _btrack_core.BayesianTracker, vol_arr: np.ndarray) -> None:
+    def set_volume(
+        self, engine: _btrack_core.BayesianTracker, vol_arr: np.ndarray
+    ) -> None:
         v = np.asarray(vol_arr, dtype=np.float64).ravel().tolist()
         engine.set_volume(v)
 
-    def get_dummy(self, engine: _btrack_core.BayesianTracker, dummy_id: int) -> btypes.PyTrackObject:
+    def get_dummy(
+        self, engine: _btrack_core.BayesianTracker, dummy_id: int
+    ) -> btypes.PyTrackObject:
         d = engine.get_dummy(int(dummy_id))
         if d is None:
             raise KeyError(f"Dummy object with ID {dummy_id} not found")
@@ -216,7 +253,9 @@ class RustLibraryWrapper:
     def num_edges(self, engine: _btrack_core.BayesianTracker) -> int:
         return engine.num_edges()
 
-    def get_graph_edge(self, engine: _btrack_core.BayesianTracker, idx: int) -> btypes.PyGraphEdge:
+    def get_graph_edge(
+        self, engine: _btrack_core.BayesianTracker, idx: int
+    ) -> btypes.PyGraphEdge:
         e = engine.get_graph_edge(int(idx))
         if e is None:
             raise IndexError(f"Graph edge index {idx} out of range")
@@ -252,7 +291,9 @@ class RustLibraryWrapper:
         }
         return engine.create_hypotheses(p_dict, int(start_frame), int(stop_frame))
 
-    def get_hypothesis(self, engine: _btrack_core.BayesianTracker, idx: int) -> hypothesis.Hypothesis:
+    def get_hypothesis(
+        self, engine: _btrack_core.BayesianTracker, idx: int
+    ) -> hypothesis.Hypothesis:
         h = engine.get_hypothesis(int(idx))
         if h is None:
             return None
@@ -267,7 +308,9 @@ class RustLibraryWrapper:
             parent_two_ID=h.parent_two_ID,
         )
 
-    def get_hypothesis_counts(self, engine: _btrack_core.BayesianTracker) -> list[tuple[int, int]]:
+    def get_hypothesis_counts(
+        self, engine: _btrack_core.BayesianTracker
+    ) -> list[tuple[int, int]]:
         return engine.get_hypothesis_counts()
 
     def optimise(
@@ -277,7 +320,9 @@ class RustLibraryWrapper:
     ) -> list[int]:
         return engine.optimise(options)
 
-    def merge(self, engine: _btrack_core.BayesianTracker, h_array: np.ndarray, count: int) -> None:
+    def merge(
+        self, engine: _btrack_core.BayesianTracker, h_array: np.ndarray, count: int
+    ) -> None:
         indices = np.asarray(h_array, dtype=np.uint32).ravel()[:count].tolist()
         engine.merge(indices)
 
@@ -301,7 +346,11 @@ def load_library(filename: os.PathLike) -> RustLibraryWrapper:
     """
     lib_file = Path(filename)
     # If the user asks for a specific non-existent fake library, raise FileNotFoundError
-    if not (lib_file.exists() or lib_file == BTRACK_LIB_PATH or "libtracker" in str(lib_file)):
+    if not (
+        lib_file.exists()
+        or lib_file == BTRACK_LIB_PATH
+        or "libtracker" in str(lib_file)
+    ):
         raise FileNotFoundError(f"Cannot load library: {filename}")
 
     logger.info("Loaded btrack Rust core engine")

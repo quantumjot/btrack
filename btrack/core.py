@@ -439,9 +439,7 @@ class BayesianTracker:
         # store a copy of the list of objects
         self._objects += objects
 
-    def _stats(
-        self, info_ptr: Any
-    ) -> btypes.PyTrackingInfo:
+    def _stats(self, info_ptr: Any) -> btypes.PyTrackingInfo:
         """Cast the info pointer back to an object."""
         if hasattr(info_ptr, "contents"):
             return info_ptr.contents
@@ -468,7 +466,7 @@ class BayesianTracker:
             of the step size provided.
         tracking_updates : list, optional
             A list of tracking update modalities to perform, e.g.
-            `[constants.BayesianUpdateFeatures.MOTION, constants.BayesianUpdateFeatures.VISUAL]`.
+            `[BayesianUpdateFeatures.MOTION, BayesianUpdateFeatures.VISUAL]`.
             See :py:class:`btrack.constants.BayesianUpdateFeatures` for details.
         """
 
@@ -570,7 +568,9 @@ class BayesianTracker:
             options if options is not None else self.configuration.optimizer_options
         )
 
-        if hasattr(self._lib, "optimise") and hasattr(self._lib, "get_hypothesis_counts"):
+        if hasattr(self._lib, "optimise") and hasattr(
+            self._lib, "get_hypothesis_counts"
+        ):
             if not self.hypothesis_model:
                 raise AttributeError("Hypothesis model has not been specified.")
 
@@ -589,7 +589,8 @@ class BayesianTracker:
             logger.info("Optimizing with pure Rust MILP solver (microlp)...")
             selected_hypotheses = self._lib.optimise(self._engine, options)
             logger.info(
-                f"Optimization complete. (Selected {len(selected_hypotheses)} hypotheses)"
+                "Optimization complete. "
+                f"(Selected {len(selected_hypotheses)} hypotheses)"
             )
 
             optimised = [

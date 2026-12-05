@@ -43,11 +43,11 @@ class Hypothesis:
     hypothesis: int = 0
     ID: int = 0
     probability: float = 0.0
-    link_ID: int = 0
-    child_one_ID: int = 0
-    child_two_ID: int = 0
-    parent_one_ID: int = 0
-    parent_two_ID: int = 0
+    link_ID: int = 0  # noqa: N815
+    child_one_ID: int = 0  # noqa: N815
+    child_two_ID: int = 0  # noqa: N815
+    parent_one_ID: int = 0  # noqa: N815
+    parent_two_ID: int = 0  # noqa: N815
 
     _fields_: ClassVar[list] = [
         ("hypothesis", int),

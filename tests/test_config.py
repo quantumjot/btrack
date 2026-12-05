@@ -140,7 +140,7 @@ def test_estimate_config_scales_with_motility():
     orig_dist_thresh = base.hypothesis_model.dist_thresh
     orig_acc = base.motion_model.accuracy
 
-    # Synthetic fast-moving cells: 24 px/frame (3x reference 8 px/frame), well-separated (150 px)
+    # Synthetic fast-moving cells: 24 px/frame (3x default 8 px/frame), 150 px apart
     objs = []
     oid = 0
     for t in range(10):

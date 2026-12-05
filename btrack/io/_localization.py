@@ -25,16 +25,16 @@ logger = logging.getLogger(__name__)
 
 
 def _ensure_labeled(x: npt.NDArray) -> tuple[npt.NDArray, bool]:
-    """Return `(labeled_array, already_unique)` without redundant connected-components passes.
+    """Return `(labeled_array, already_unique)` without redundant labeling passes.
 
     * Boolean masks are always binary and require `skimage.measure.label`.
     * Integer masks with `>= 2` distinct non-zero values are already instance-labeled
       (e.g. CTC, Cellpose, StarDist); passing them directly preserves multi-part
-      instance labels (avoiding 1-px detached-pixel shattering) and skips costly 2D/3D `label()`.
-    * Integer masks with a single non-zero value (e.g. `{0, 1}` or `{0, 255}` binary masks,
-      or a frame containing a single labeled instance) run `label(x, return_num=True)` once:
-      if `num <= 1` the mask is already unique; if `num > 1` the connected-component relabeling
-      is returned directly.
+      instance labels (avoiding detached-pixel shattering) and skips `label()`.
+    * Integer masks with a single non-zero value (e.g. `{0, 1}` or `{0, 255}`
+      binary masks, or a single labeled instance) run `label(x, return_num=True)`
+      once: if `num <= 1` the mask is already unique; if `num > 1` the
+      connected-component relabeling is returned directly.
     """
     if x.dtype == bool:
         return label(x), False

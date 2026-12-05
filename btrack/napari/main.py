@@ -271,6 +271,7 @@ def run(
 def _run_tracker(
     segmentation: napari.layers.Image | napari.layers.Labels,
     tracker_config: TrackerConfig,
+    *,
     auto_calibrate: bool = True,
 ) -> tuple[npt.NDArray, dict, dict]:
     """
@@ -289,9 +290,7 @@ def _run_tracker(
     ):
         # append the objects to be tracked
         pbr.set_description("Convert segmentation to trackable objects")
-        segmented_objects = segmentation_to_objects(
-            segmentation.data, scale=scale_arg
-        )
+        segmented_objects = segmentation_to_objects(segmentation.data, scale=scale_arg)
         pbr.update(1)
 
         pbr.set_description("Initialising the tracker")
@@ -336,7 +335,7 @@ def _run_tracker(
         pbr.set_description("Convert to napari tracks layer")
         data, properties, graph = tracker.to_napari()
         if scale_arg is not None and len(data) > 0:
-            # Convert physical coords back to voxel coords since add_tracks applies layer scale
+            # Convert physical coords back to voxel coords (add_tracks applies scale)
             data = data.copy()
             data[:, 2:] /= np.asarray(scale_arg, dtype=float)
         pbr.update(1)

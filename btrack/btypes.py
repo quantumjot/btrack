@@ -95,14 +95,14 @@ class PyTrackObject:
         ("features", None),
     ]
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         ID: int = 0,
         x: float = 0.0,
         y: float = 0.0,
         z: float = 0.0,
         t: int = 0,
-        dummy: bool = False,
+        dummy: bool = False,  # noqa: FBT001, FBT002
         states: int = len(constants.States),
         label: int = constants.States.NULL.value,
     ):

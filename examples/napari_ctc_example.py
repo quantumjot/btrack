@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Load a Cell Tracking Challenge (CTC) dataset + GT tracks in napari with the btrack plugin.
+"""Load a Cell Tracking Challenge (CTC) dataset + GT tracks in napari with btrack.
 
 Examples
 --------
@@ -7,21 +7,28 @@ Examples
     python examples/napari_ctc_example.py
 
     # 3D anisotropic dataset (Fluo-N3DH-SIM+)
-    python examples/napari_ctc_example.py benchmarks/ctc_data/Fluo-N3DH-SIM+ --seq 01 --scale 1.61,1.0,1.0
+    python examples/napari_ctc_example.py benchmarks/ctc_data/Fluo-N3DH-SIM+ \\
+        --seq 01 --scale 1.61,1.0,1.0
 
     # 3D C. elegans dataset with ST/SEG input masks
-    python examples/napari_ctc_example.py benchmarks/ctc_data/Fluo-N3DH-CE --seq 01 --scale 11.11,1.0,1.0
+    python examples/napari_ctc_example.py benchmarks/ctc_data/Fluo-N3DH-CE \\
+        --seq 01 --scale 11.11,1.0,1.0
 """
 
 from __future__ import annotations
 
+import napari
+
 import argparse
+import logging
 from pathlib import Path
 
-import napari
 import numpy as np
 import tifffile
 from skimage.measure import regionprops
+
+logger = logging.getLogger(__name__)
+MIN_TRACK_COLUMNS = 4
 
 
 def load_tif_stack(directory: Path, max_frames: int | None = None) -> np.ndarray:
@@ -37,11 +44,11 @@ def load_tif_stack(directory: Path, max_frames: int | None = None) -> np.ndarray
 def load_ctc_gt_tracks(
     gt_tra_dir: Path,
 ) -> tuple[np.ndarray, dict[int, list[int]]]:
-    """Build napari `(ID, t, [z,] y, x)` tracks array and lineage `graph` from CTC GT/TRA."""
+    """Build napari `(ID, t, [z,] y, x)` tracks and lineage `graph` from CTC GT/TRA."""
     tra_masks = load_tif_stack(gt_tra_dir)
     man_track_path = gt_tra_dir / "man_track.txt"
     if not man_track_path.exists():
-        raise FileNotFoundError(f"Missing CTC ground-truth track file: {man_track_path}")
+        raise FileNotFoundError(f"Missing CTC ground-truth file: {man_track_path}")
 
     # Parse man_track.txt: `track_id start_frame end_frame parent_id`
     graph: dict[int, list[int]] = {}
@@ -49,9 +56,9 @@ def load_ctc_gt_tracks(
     with open(man_track_path, encoding="utf-8") as fh:
         for line in fh:
             parts = line.strip().split()
-            if len(parts) < 4:
+            if len(parts) < MIN_TRACK_COLUMNS:
                 continue
-            tid, _b, _e, parent = (int(p) for p in parts[:4])
+            tid, _b, _e, parent = (int(p) for p in parts[:MIN_TRACK_COLUMNS])
             valid_ids.add(tid)
             if parent > 0 and parent != tid:
                 graph[tid] = [parent]
@@ -85,7 +92,7 @@ def load_ctc_gt_tracks(
 
 
 def resolve_seg_dir(dataset_dir: Path, seq: str, seg_source: str) -> Path:
-    """Resolve input segmentation directory (`ST` prefers `<seq>_ST/SEG`, falling back to `GT/TRA`)."""
+    """Resolve segmentation directory (`ST` prefers `<seq>_ST/SEG`, else `GT/TRA`)."""
     candidates = []
     if seg_source == "ST":
         candidates.append(dataset_dir / f"{seq}_ST" / "SEG")
@@ -101,20 +108,22 @@ def resolve_seg_dir(dataset_dir: Path, seq: str, seg_source: str) -> Path:
         ):
             return candidate
     raise FileNotFoundError(
-        f"Could not find segmentation masks for {dataset_dir}/{seq} (tried {candidates})"
+        f"Could not find segmentation masks for {dataset_dir}/{seq} "
+        f"(tried {candidates})"
     )
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(
-        description="Open a CTC dataset (images, segmentation, GT tracks) in napari with btrack."
+        description="Open a CTC dataset (images, seg, GT tracks) in napari with btrack."
     )
     parser.add_argument(
         "dataset_dir",
         type=Path,
         nargs="?",
         default=Path("benchmarks/ctc_data/Fluo-N2DH-SIM+"),
-        help="Path to a CTC dataset directory (default: benchmarks/ctc_data/Fluo-N2DH-SIM+)",
+        help="Path to a CTC dataset directory.",
     )
     parser.add_argument(
         "--seq",
@@ -126,13 +135,13 @@ def main() -> None:
         "--seg-source",
         choices=["ST", "GT_TRA"],
         default="ST",
-        help="Input segmentation source: ST (prefers <seq>_ST/SEG) or GT_TRA (default: ST)",
+        help="Input segmentation source: ST or GT_TRA (default: ST)",
     )
     parser.add_argument(
         "--scale",
         type=str,
         default="",
-        help="Optional comma-separated spatial voxel scale in (Z,Y,X) or (Y,X) order (e.g. 1.61,1.0,1.0)",
+        help="Optional comma-separated voxel scale (Z,Y,X) or (Y,X), e.g. 1.61,1.0,1.0",
     )
     args = parser.parse_args()
 
@@ -142,32 +151,36 @@ def main() -> None:
     gt_tra_dir = dataset_dir / f"{seq}_GT" / "TRA"
     img_dir = dataset_dir / seq
 
-    print(f"Loading segmentation from {seg_dir}...")
+    logger.info("Loading segmentation from %s...", seg_dir)
     segmentation = load_tif_stack(seg_dir)
     n_frames = segmentation.shape[0]
     ndim = segmentation.ndim - 1  # 2 for (T, Y, X), 3 for (T, Z, Y, X)
 
     layer_scale: tuple[float, ...] = (1.0,) * segmentation.ndim
     if args.scale.strip():
-        spatial_scale = tuple(float(s.strip()) for s in args.scale.split(",") if s.strip())
+        spatial_scale = tuple(
+            float(s.strip()) for s in args.scale.split(",") if s.strip()
+        )
         if len(spatial_scale) != ndim:
             raise ValueError(
-                f"Expected {ndim} spatial scale values for {ndim}D data, got {spatial_scale}"
+                f"Expected {ndim} spatial scale values for {ndim}D data, "
+                f"got {spatial_scale}"
             )
         layer_scale = (1.0, *spatial_scale)
 
     images = None
     if img_dir.exists() and (any(img_dir.glob("*.tif")) or any(img_dir.glob("*.tiff"))):
-        print(f"Loading raw images from {img_dir}...")
+        logger.info("Loading raw images from %s...", img_dir)
         images = load_tif_stack(img_dir, max_frames=n_frames)
 
     gt_tracks, gt_graph = None, {}
     if (gt_tra_dir / "man_track.txt").exists():
-        print(f"Loading GT tracks from {gt_tra_dir}...")
+        logger.info("Loading GT tracks from %s...", gt_tra_dir)
         gt_tracks, gt_graph = load_ctc_gt_tracks(gt_tra_dir)
-        print(
-            f"Loaded {len(np.unique(gt_tracks[:, 0]))} GT tracks "
-            f"({len(gt_graph)} parent-child links)."
+        logger.info(
+            "Loaded %d GT tracks (%d parent-child links).",
+            len(np.unique(gt_tracks[:, 0])),
+            len(gt_graph),
         )
 
     viewer = napari.Viewer(title=f"btrack CTC: {dataset_dir.name} ({seq})")

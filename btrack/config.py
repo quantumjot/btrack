@@ -5,6 +5,7 @@ from .btypes import ImagingVolume
 from .models import HypothesisModel, MotionModel, ObjectModel
 from .utils import read_hypothesis_model, read_motion_model, read_object_model
 
+import copy
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 from pydantic import BaseModel, Field, field_validator
+from scipy.spatial import cKDTree
 
 # get the logger instance
 logger = logging.getLogger(__name__)
@@ -65,7 +67,7 @@ class TrackerConfig(BaseModel):
         The concentration parameter (kappa) for the normalized Gaussian visual
         feature Bayes factor `exp(kappa * (1.0 - mse))` during visual tracking
         updates. Controls visual feature selectivity (for z-scored scalar
-        features, values around `0.5`–`1.5` work well).
+        features, values around `0.5`-`1.5` work well).
     tracking_updates : list
         A list of feature modalities to be used for tracking, such as MOTION
         (Kalman filter spatial prediction) or VISUAL (Gaussian appearance similarity).
@@ -211,8 +213,6 @@ def scale_config(
     scaled_cfg : TrackerConfig
         Deep-copied configuration with calibrated `motion_model.R` and `P`.
     """
-    import copy
-
     scaled = copy.deepcopy(cfg)
     if scaled.motion_model is None or not scale:
         return scaled
@@ -225,8 +225,7 @@ def scale_config(
     for axis, s_val in enumerate(xyz_scale[: R.shape[0]]):
         if s_val > 0.0:
             quant_var = (0.5 * float(s_val)) ** 2
-            if R[axis, axis] < quant_var:
-                R[axis, axis] = quant_var
+            R[axis, axis] = max(R[axis, axis], quant_var)
             if axis < P.shape[0] and P[axis, axis] < R[axis, axis]:
                 P[axis, axis] = R[axis, axis]
 
@@ -235,7 +234,7 @@ def scale_config(
     return scaled
 
 
-def estimate_config(
+def estimate_config(  # noqa: PLR0912, PLR0915
     objects: list,
     base_config: TrackerConfig | None = None,
     scale: tuple[float, ...] | None = None,
@@ -257,21 +256,20 @@ def estimate_config(
     base_config : TrackerConfig, optional
         Base configuration to adapt. Defaults to the bundled `cell_config()`.
     scale : tuple[float, ...], optional
-        Optional voxel scale `(Z, Y, X)` or `(Y, X)` passed to `segmentation_to_objects`.
-        If provided, anisotropic quantization noise is also applied via `scale_config`.
+        Optional voxel scale `(Z, Y, X)` or `(Y, X)` passed to
+        `segmentation_to_objects`. If provided, anisotropic quantization noise
+        is also applied via `scale_config`.
     max_frame_pairs : int, default=60
         Maximum number of consecutive frame pairs sampled for speed on long movies.
 
     Returns
     -------
     estimated_cfg : TrackerConfig
-        A new, inspectable `TrackerConfig` adapted to the spatial and motion scale of `objects`.
+        A new, inspectable `TrackerConfig` adapted to the spatial and motion
+        scale of `objects`.
     """
-    import copy
-    from scipy.spatial import cKDTree
-
     if base_config is None:
-        from btrack import datasets
+        from btrack import datasets  # noqa: PLC0415
 
         cfg = load_config(datasets.cell_config())
     else:
@@ -286,13 +284,16 @@ def estimate_config(
             (float(obj.x), float(obj.y), float(obj.z))
         )
 
+    min_samples = 2
+    z_eps = 1e-6
+
     frames = sorted(by_frame.keys())
-    if len(frames) < 2:
+    if len(frames) < min_samples:
         return scale_config(cfg, scale) if scale is not None else cfg
 
     # Detect 2D vs 3D from z spread
     all_z = [p[2] for pts in by_frame.values() for p in pts]
-    is_3d = (max(all_z) - min(all_z)) > 1e-6
+    is_3d = (max(all_z) - min(all_z)) > z_eps
 
     consec_pairs = [
         (frames[i], frames[i + 1])
@@ -319,7 +320,7 @@ def estimate_config(
         tree0 = cKDTree(pts0)
         tree1 = cKDTree(pts1)
 
-        if len(pts0) >= 2:
+        if len(pts0) >= min_samples:
             d_intra, _ = tree0.query(pts0, k=2)
             nn_dists.extend(d_intra[:, 1].tolist())
 
@@ -337,11 +338,13 @@ def estimate_config(
     d_nn = float(np.median(nn_dists)) if nn_dists else float("inf")
 
     # Reference default cell_config assumes ~8 px p95 step and ~45 px cell spacing.
-    # Floor s_motion by a fraction of intra-frame spacing d_nn so slow-moving dense cells
-    # never collapse Q/accuracy below centroid-jitter scale (remaining 100% unit-invariant).
+    # Floor s_motion by a fraction of intra-frame spacing d_nn so slow-moving dense
+    # cells never collapse Q/accuracy below jitter scale (remaining unit-invariant).
     s_step = d_step_95 / 8.0
     if np.isfinite(d_nn) and d_nn > 0.0:
-        s_floor = min(0.25 * d_nn / 6.0, 2.0 * s_step) if s_step > 0.0 else 0.25 * d_nn / 6.0
+        s_floor = (
+            min(0.25 * d_nn / 6.0, 2.0 * s_step) if s_step > 0.0 else 0.25 * d_nn / 6.0
+        )
         s_motion = max(s_step, s_floor, 1e-4)
         # Allow larger division/linking reach for large whole cells (e.g. DIC) without
         # exceeding intra-frame spacing on sparse fast datasets

@@ -1,3 +1,6 @@
+include Cargo.toml
+include Cargo.lock
+graft crates
 graft btrack/libs
 graft btrack/configs
 prune docs
@@ -5,3 +8,4 @@ prune tests
 prune models
 prune examples
 prune benchmarks
+prune target

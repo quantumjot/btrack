@@ -160,7 +160,7 @@ fn extract_optimiser_options(
 ) -> PyResult<OptimiserOptions> {
     let mut opts = OptimiserOptions::default();
     if let Some(opt_obj) = options {
-        if let Ok(dict) = opt_obj.downcast::<pyo3::types::PyDict>() {
+        if let Ok(dict) = opt_obj.cast::<pyo3::types::PyDict>() {
             // GLPK-compatible `tm_lim` in milliseconds
             if let Ok(Some(v)) = dict.get_item("tm_lim") {
                 if let Ok(ms) = v.extract::<f64>() {
@@ -224,7 +224,7 @@ fn optimise_hypotheses(
     options: Option<&Bound<'_, pyo3::PyAny>>,
 ) -> PyResult<Vec<usize>> {
     let mut rust_hyps = Vec::new();
-    for item in hyps.iter()? {
+    for item in hyps.try_iter()? {
         let item = item?;
         rust_hyps.push(extract_hypothesis(&item)?);
     }
@@ -239,7 +239,7 @@ fn optimise_hypotheses(
 
 /// Python-compatible Hypothesis structure.
 #[cfg(feature = "python")]
-#[pyclass(name = "Hypothesis")]
+#[pyclass(name = "Hypothesis", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyHypothesis {
     #[pyo3(get, set)]
@@ -307,7 +307,7 @@ impl PyHypothesis {
 
 /// Statistics returned from tracking execution.
 #[cfg(feature = "python")]
-#[pyclass(name = "TrackingInfo")]
+#[pyclass(name = "TrackingInfo", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyTrackingInfo {
     #[pyo3(get)]
@@ -343,7 +343,7 @@ impl PyTrackingInfo {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         dict.set_item("error", self.error)?;
         dict.set_item("n_tracks", self.n_tracks)?;
         dict.set_item("n_active", self.n_active)?;
@@ -588,7 +588,7 @@ impl PyBayesianTracker {
     }
 
     fn append_batch(&mut self, objects: &Bound<'_, pyo3::PyAny>) -> PyResult<()> {
-        let iter = objects.iter()?;
+        let iter = objects.try_iter()?;
         let cap = objects.len().unwrap_or(0);
         let mut batch = Vec::with_capacity(cap);
         for item in iter {
@@ -729,7 +729,7 @@ impl PyBayesianTracker {
             .get(trk_idx)
             .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("Track index {trk_idx} out of range")))?;
         let rows: Vec<Vec<f64>> = trk.track.iter().map(|obj| vec![obj.x, obj.y, obj.z]).collect();
-        PyArray2::from_vec2_bound(py, &rows)
+        PyArray2::from_vec2(py, &rows)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
@@ -752,7 +752,7 @@ impl PyBayesianTracker {
             }
             rows.push(row);
         }
-        PyArray2::from_vec2_bound(py, &rows)
+        PyArray2::from_vec2(py, &rows)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
@@ -782,7 +782,7 @@ impl PyBayesianTracker {
             }
             rows.push(row);
         }
-        PyArray2::from_vec2_bound(py, &rows)
+        PyArray2::from_vec2(py, &rows)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
@@ -805,7 +805,7 @@ impl PyBayesianTracker {
             }
             rows.push(row);
         }
-        PyArray2::from_vec2_bound(py, &rows)
+        PyArray2::from_vec2(py, &rows)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
@@ -822,7 +822,7 @@ impl PyBayesianTracker {
             let lbl = trk.track[i].label;
             rows.push(vec![t, lbl]);
         }
-        PyArray2::from_vec2_bound(py, &rows)
+        PyArray2::from_vec2(py, &rows)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
     }
 
@@ -858,7 +858,7 @@ impl PyBayesianTracker {
         hp.feature_concentration = self.inner.config.feature_concentration;
 
         if let Some(p) = params {
-            if let Ok(dict) = p.downcast::<pyo3::types::PyDict>() {
+            if let Ok(dict) = p.cast::<pyo3::types::PyDict>() {
                 if let Ok(Some(v)) = dict.get_item("lambda_time") { if let Ok(val) = v.extract() { hp.lambda_time = val; } }
                 if let Ok(Some(v)) = dict.get_item("lambda_dist") { if let Ok(val) = v.extract() { hp.lambda_dist = val; } }
                 if let Ok(Some(v)) = dict.get_item("lambda_link") { if let Ok(val) = v.extract() { hp.lambda_link = val; } }

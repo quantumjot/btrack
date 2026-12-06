@@ -4,12 +4,11 @@ from . import btypes, config, constants, libwrapper, models, utils
 from .io import export_delegator, localizations_to_objects
 from .optimise import hypothesis, optimiser
 
-import ctypes
 import itertools
 import logging
 import os
 import warnings
-from typing import Union
+from typing import Any, Union
 
 import numpy as np
 from numpy import typing as npt
@@ -26,7 +25,7 @@ class BayesianTracker:
     BayesianTracker is a multi object tracking algorithm, specifically used to
     reconstruct tracks in crowded fields. Here we use a probabilistic network of
     information to perform the trajectory linking. This class is a wrapper for
-    the C++ implementation of the BayesianTracker.
+    the Rust implementation of the BayesianTracker.
 
     Parameters
     ----------
@@ -58,16 +57,23 @@ class BayesianTracker:
     Notes
     -----
     This method uses positional information (position, velocity ...) as well as
-    visual information (labels, features...) for track linking.
+    visual appearance features for track linking.
 
     The tracking algorithm assembles reliable sections of track that do not
     contain splitting events (tracklets). Each new tracklet initiates a
     probabilistic model in the form of a Kalman filter [1]_, and utilises this to
     predict future states (and error in states) of each of the objects in the
-    field of view.  We assign new observations to the growing tracklets
-    (linking) by evaluating the posterior probability of each potential linkage
-    from a Bayesian belief matrix for all possible linkages [2]_. The best
-    linkages are those with the highest posterior probability.
+    field of view.
+
+    We assign new observations to the growing tracklets (linking) by evaluating
+    the posterior probability of each potential linkage using a closed-form
+    symmetric joint categorical Bayesian update across all candidate objects [2]_.
+    When visual features are enabled, visual similarity is modeled via a
+    normalized Gaussian Bayes factor (`exp(kappa * (1.0 - mse))`).
+    The best linkages are those with the highest posterior probability.
+    Configurations can be calibrated for anisotropic voxel spacing or arbitrary
+    motility scales via :py:func:`btrack.config.scale_config` and
+    :py:func:`btrack.config.estimate_config`.
 
     Data can be passed in in the following formats:
 
@@ -124,7 +130,7 @@ class BayesianTracker:
         self,
         verbose: bool = True,  # noqa: FBT001 FBT002
     ):
-        """Initialise the BayesianTracker C++ engine and parameters."""
+        """Initialise the BayesianTracker Rust engine and parameters."""
 
         # load the library, get an instance of the engine
         self._initialised = False
@@ -139,6 +145,9 @@ class BayesianTracker:
 
         # silently set the update method to EXACT
         self._lib.set_update_mode(self._engine, self.configuration.update_method.value)
+        self._lib.set_feature_concentration(
+            self._engine, self.configuration.feature_concentration
+        )
 
         # default parameters and space for stored objects
         self._objects: list[btypes.PyTrackObject] = []
@@ -180,7 +189,7 @@ class BayesianTracker:
         self._config = configuration
 
         # set all configuration options using setattr
-        for attr in configuration.__fields__:
+        for attr in type(configuration).model_fields:
             setattr(self, attr, getattr(configuration, attr))
 
         self._initialised = True
@@ -198,12 +207,12 @@ class BayesianTracker:
         if not attr.startswith("_") and self.configuration.verbose:
             logger.info(f"Setting {attr} -> {value}")
 
-        if attr in config.TrackerConfig.__fields__:
+        if attr in config.TrackerConfig.model_fields:
             setattr(self.configuration, attr, value)
         else:
             object.__setattr__(self, attr, value)
 
-        # if we need to update the C++ library instance, do it here
+        # if we need to update the Rust library instance, do it here
         attrs_to_update = [
             "motion_model",
             "object_model",
@@ -211,6 +220,7 @@ class BayesianTracker:
             "volume",
             "update_method",
             "store_candidate_graph",
+            "feature_concentration",
         ]
         if attr in attrs_to_update and value is not None:
             update_lib_func = getattr(self, f"_{attr}")
@@ -218,6 +228,10 @@ class BayesianTracker:
 
     def __len__(self) -> int:
         return self.n_tracks
+
+    def _feature_concentration(self, kappa: float) -> None:
+        """Set the concentration parameter (kappa) for visual feature likelihoods."""
+        self._lib.set_feature_concentration(self._engine, float(kappa))
 
     def _max_search_radius(self, max_search_radius: int):
         """Set the maximum search radius for fast cost updates."""
@@ -332,7 +346,7 @@ class BayesianTracker:
             A motion model to be used by the tracker.
         """
 
-        # need to populate fields in the C++ library
+        # need to populate fields in the Rust library
         self._lib.motion(
             self._engine,
             model.measurements,
@@ -360,7 +374,7 @@ class BayesianTracker:
         logger.info(f"Loading object model: {model.name}")
         self.configuration.object_model = model
 
-        # need to populate fields in the C++ library
+        # need to populate fields in the Rust library
         self._lib.model(
             self._engine,
             model.states,
@@ -372,7 +386,7 @@ class BayesianTracker:
     @property
     def frame_range(self) -> tuple:
         """Return the frame range."""
-        return tuple(self.configuration.frame_range)
+        return tuple(self._frame_range)
 
     @property
     def objects(self) -> list[btypes.PyTrackObject]:
@@ -392,30 +406,44 @@ class BayesianTracker:
         """
 
         objects = localizations_to_objects(objects)
+        if not objects:
+            return
+
+        base_id = len(self._objects)
+        features = self.configuration.features
+        first_append = base_id == 0
 
         for idx, obj in enumerate(objects):
             if not isinstance(obj, btypes.PyTrackObject):
                 raise TypeError("track_object must be a `PyTrackObject`")
 
-            obj.ID = idx + len(self._objects)  # make sure ID tracks properly
+            obj.ID = idx + base_id  # make sure ID tracks properly
 
             # call the `obj.set_features` method for each object, which will
             # set the pointer to the array for the tracker
-            obj.set_features(self.configuration.features)
+            obj.set_features(features)
 
-            self._frame_range[1] = max(obj.t, self._frame_range[1])
-            _ = self._lib.append(self._engine, obj)
+            if first_append and idx == 0:
+                self._frame_range[0] = obj.t
+                self._frame_range[1] = obj.t
+            else:
+                self._frame_range[0] = min(obj.t, self._frame_range[0])
+                self._frame_range[1] = max(obj.t, self._frame_range[1])
+
+        if hasattr(self._lib, "append_batch"):
+            self._lib.append_batch(self._engine, objects)
+        else:
+            for obj in objects:
+                _ = self._lib.append(self._engine, obj)
 
         # store a copy of the list of objects
         self._objects += objects
 
-    def _stats(self, info_ptr: ctypes.pointer) -> btypes.PyTrackingInfo:
+    def _stats(self, info_ptr: Any) -> btypes.PyTrackingInfo:
         """Cast the info pointer back to an object."""
-
-        if not isinstance(info_ptr, ctypes.POINTER(btypes.PyTrackingInfo)):
-            raise TypeError("Stats requires the pointer to the object")
-
-        return info_ptr.contents
+        if hasattr(info_ptr, "contents"):
+            return info_ptr.contents
+        return info_ptr
 
     def track_interactive(self, *args, **kwargs) -> None:
         logger.warning("`track_interactive` will be deprecated. Use `track` instead.")
@@ -437,8 +465,9 @@ class BayesianTracker:
             statistics. The tracking will be followed to completion, regardless
             of the step size provided.
         tracking_updates : list, optional
-            A list of tracking updates to perform. See
-            :py:class:`btrack.btypes.BayesianUpdateFeatures` for details.
+            A list of tracking update modalities to perform, e.g.
+            `[BayesianUpdateFeatures.MOTION, BayesianUpdateFeatures.VISUAL]`.
+            See :py:class:`btrack.constants.BayesianUpdateFeatures` for details.
         """
 
         logger.info("Starting tracking... ")
@@ -476,7 +505,7 @@ class BayesianTracker:
             logger.info(
                 f" - Found {self.n_tracks} tracks in "
                 f"{1 + self._frame_range[1]} frames "
-                f"(in {stats.t_total_time}s)"
+                f"(in {stats.t_total_time / 1000.0:.3f}s)"
             )
             logger.info(
                 f" - Inserted {self.n_dummies} dummy objects to fill tracking gaps"
@@ -505,9 +534,17 @@ class BayesianTracker:
         # now get all of the hypotheses
         return [self._lib.get_hypothesis(self._engine, h) for h in range(n_hypotheses)]
 
-    def optimize(self, **kwargs):
+    def optimize(
+        self,
+        options: dict | None = None,
+        **kwargs,
+    ) -> list[hypothesis.Hypothesis]:
         """Proxy for `optimise` for our American friends ;)"""
-        return self.optimise(options=kwargs)
+        if options is None and kwargs:
+            options = kwargs
+        elif options is not None and kwargs:
+            options = {**options, **kwargs}
+        return self.optimise(options=options)
 
     def optimise(self, options: dict | None = None) -> list[hypothesis.Hypothesis]:
         """Optimize the tracks.
@@ -515,7 +552,8 @@ class BayesianTracker:
         Parameters
         ----------
         options : dict
-            A set of options to be used by GLPK during convex optimization.
+            Optional solver options passed to the Rust MILP optimizer
+            (e.g. ``{"tm_lim": 60_000}``).
 
         Returns
         -------
@@ -534,39 +572,78 @@ class BayesianTracker:
         logger.info(f"Loading hypothesis model: {self.hypothesis_model.name}")
 
         logger.info(f"Calculating hypotheses (relax: {self.hypothesis_model.relax})...")
-        hypotheses = self.hypotheses()
-
-        # if we have not been provided with optimizer options, use the default
-        # from the configuration.
         options = (
             options if options is not None else self.configuration.optimizer_options
         )
 
-        # if we don't have any hypotheses return
-        if not hypotheses:
-            logger.warning("No hypotheses could be found.")
-            return []
+        if hasattr(self._lib, "optimise") and hasattr(
+            self._lib, "get_hypothesis_counts"
+        ):
+            if not self.hypothesis_model:
+                raise AttributeError("Hypothesis model has not been specified.")
 
-        # set up the track optimiser
-        track_linker = optimiser.TrackOptimiser(options=options)
-        track_linker.hypotheses = hypotheses
-        selected_hypotheses = track_linker.optimise()
-        optimised = [hypotheses[i] for i in selected_hypotheses]
-
-        if not optimised:
-            logger.warning("Optimization failed.")
-            return []
-
-        h_original = [h.hypothesis_type for h in hypotheses]
-        h_optimise = [h.hypothesis_type for h in optimised]
-        h_types = sorted(set(h_original), key=lambda h: h.value)
-
-        for h_type in h_types:
-            logger.info(
-                f" - {h_type}: {h_optimise.count(h_type)}"
-                f" (of {h_original.count(h_type)})"
+            n_hypotheses = self._lib.create_hypotheses(
+                self._engine,
+                self.hypothesis_model.as_ctype(),
+                self._frame_range[0],
+                self._frame_range[1],
             )
-        logger.info(f" - TOTAL: {len(hypotheses)} hypotheses")
+            if n_hypotheses == 0:
+                logger.warning("No hypotheses could be found.")
+                return []
+
+            logger.info("Setting up constraints matrix for global optimisation...")
+            logger.info(f"Using optimizer options: {options}...")
+            logger.info("Optimizing with pure Rust MILP solver (microlp)...")
+            selected_hypotheses = self._lib.optimise(self._engine, options)
+            logger.info(
+                "Optimization complete. "
+                f"(Selected {len(selected_hypotheses)} hypotheses)"
+            )
+
+            optimised = [
+                self._lib.get_hypothesis(self._engine, i) for i in selected_hypotheses
+            ]
+            if not optimised:
+                logger.warning("Optimization failed.")
+                return []
+
+            counts_orig = {
+                constants.Fates(htype): cnt
+                for htype, cnt in self._lib.get_hypothesis_counts(self._engine)
+            }
+            h_optimise = [h.hypothesis_type for h in optimised]
+            for h_type in sorted(counts_orig, key=lambda h: h.value):
+                logger.info(
+                    f" - {h_type}: {h_optimise.count(h_type)}"
+                    f" (of {counts_orig[h_type]})"
+                )
+            logger.info(f" - TOTAL: {n_hypotheses} hypotheses")
+        else:
+            hypotheses = self.hypotheses()
+            if not hypotheses:
+                logger.warning("No hypotheses could be found.")
+                return []
+
+            track_linker = optimiser.TrackOptimiser(options=options)
+            track_linker.hypotheses = hypotheses
+            selected_hypotheses = track_linker.optimise()
+            optimised = [hypotheses[i] for i in selected_hypotheses]
+
+            if not optimised:
+                logger.warning("Optimization failed.")
+                return []
+
+            h_original = [h.hypothesis_type for h in hypotheses]
+            h_optimise = [h.hypothesis_type for h in optimised]
+            h_types = sorted(set(h_original), key=lambda h: h.value)
+
+            for h_type in h_types:
+                logger.info(
+                    f" - {h_type}: {h_optimise.count(h_type)}"
+                    f" (of {h_original.count(h_type)})"
+                )
+            logger.info(f" - TOTAL: {len(hypotheses)} hypotheses")
 
         # now that we have generated the optimal sequence, merge all of the
         # tracks, delete fragments and assign divisions

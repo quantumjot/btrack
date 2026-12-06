@@ -19,6 +19,7 @@ def _random_config() -> dict:
         "store_candidate_graph": bool(rng.uniform(0, 2)),
         "verbose": bool(rng.uniform(0, 2)),
         "volume": tuple((0, rng.uniform(1, 100)) for _ in range(3)),
+        "feature_concentration": float(rng.uniform(0.1, 10.0)),
     }
 
 
@@ -111,3 +112,51 @@ def test_config_tracker(get_cfg):
     with btrack.BayesianTracker() as tracker:
         tracker.configure(cfg)
         _validate_config(tracker, cfg_dict)
+
+
+def test_scale_config_anisotropic_z():
+    """Test that scale_config increases Z measurement noise for anisotropic 3D data
+    without mutating the original config or isotropic XY axes."""
+    base = btrack.config.load_config(CONFIG_FILE)
+    orig_r = base.motion_model.R.copy()
+
+    scaled = btrack.config.scale_config(base, (11.11, 1.0, 1.0))
+
+    # Original config must not be mutated
+    np.testing.assert_array_equal(base.motion_model.R, orig_r)
+    # XY axes remain untouched
+    assert scaled.motion_model.R[0, 0] == orig_r[0, 0]
+    assert scaled.motion_model.R[1, 1] == orig_r[1, 1]
+    # Z axis reflects (0.5 * 11.11)^2 quantization variance
+    expected_rz = (0.5 * 11.11) ** 2
+    assert np.isclose(scaled.motion_model.R[2, 2], expected_rz)
+    assert scaled.motion_model.P[2, 2] >= expected_rz
+
+
+def test_estimate_config_scales_with_motility():
+    """Test that estimate_config scales motion & hypothesis parameters proportionally
+    for fast-moving objects without mutating base_config."""
+    base = btrack.config.load_config(CONFIG_FILE)
+    orig_dist_thresh = base.hypothesis_model.dist_thresh
+    orig_acc = base.motion_model.accuracy
+
+    # Synthetic fast-moving cells: 24 px/frame (3x default 8 px/frame), 150 px apart
+    objs = []
+    oid = 0
+    for t in range(10):
+        for cell_idx in range(4):
+            obj = btrack.btypes.PyTrackObject()
+            obj.ID = oid
+            obj.x = 100.0 + cell_idx * 150.0 + t * 24.0
+            obj.y = 100.0 + cell_idx * 150.0
+            obj.z = 0.0
+            obj.t = t
+            objs.append(obj)
+            oid += 1
+
+    est = btrack.config.estimate_config(objs, base_config=base)
+    assert base.hypothesis_model.dist_thresh == orig_dist_thresh
+    assert base.motion_model.accuracy == orig_acc
+    assert est.motion_model.accuracy > 2.5 * orig_acc
+    assert est.hypothesis_model.dist_thresh > 2.5 * orig_dist_thresh
+    assert est.motion_model.Q[0, 0] > 6.0 * base.motion_model.Q[0, 0]

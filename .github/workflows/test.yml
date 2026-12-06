@@ -9,68 +9,88 @@ on:
       - '**.rst'
 
 jobs:
-  cross-compile-windows:
-    name: Cross-compile Windows libraries
+  test-rust:
+    name: Rust core unit tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Build Windows libraries
-        uses: ./.github/actions/build-btrack
-        with:
-          cross-compile-windows: true
-          upload-artifacts: true
-
-      - name: Verify Windows libraries
+      - name: Ensure stable Rust toolchain
+        shell: bash
         run: |
-          echo "Windows libraries built:"
-          ls -la btrack/libs/
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
 
-          # Check for DLL files (case insensitive)
-          dll_count=$(find btrack/libs/ -type f \( -iname '*.dll' \) | wc -l)
-          if [ "$dll_count" -eq 0 ]; then
-            echo "ERROR: No Windows DLL files found!"
-            exit 1
-          fi
-          echo "✓ Found $dll_count Windows DLL file(s)"
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
-  test-unix:
+      - name: Run cargo test
+        run: cargo test -p btrack_core
+
+  test-python:
     name: Test ${{ matrix.os }} - Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12"]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
           cache-dependency-path: 'pyproject.toml'
 
-      - name: Build btrack libraries
-        uses: ./.github/actions/build-btrack
+      - name: Ensure stable Rust toolchain
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v5
         with:
-          upload-artifacts: false
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Setup Qt Libs (Linux)
         if: runner.os == 'Linux'
         uses: tlambert03/setup-qt-libs@v1
 
       - name: Install dependencies
+        shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
-          # Install napari and testing dependencies
-          python -m pip install napari pyqt5 pytest-cov pytest-qt
-          # Linux-specific dependencies
+          python -m pip install "napari[pyqt6]" pytest-cov pytest-qt
           if [ "${{ runner.os }}" = "Linux" ]; then
             python -m pip install pytest-xvfb
           fi
@@ -80,58 +100,8 @@ jobs:
         env:
           CI: true
           GITHUB_ACTIONS: true
-          # Windows-only: Force Qt to render windows offscreen to avoid OpenGL context issues
           QT_QPA_PLATFORM: ${{ runner.os == 'Windows' && 'offscreen' || '' }}
-          # Force software rendering to avoid OpenGL context issues
           QT_OPENGL: software
-          # Disable napari GUI in headless environment
-          NAPARI_APPLICATION_IPY_INTERACTIVE: false
-
-      - name: Upload coverage
-        uses: codecov/codecov-action@v4
-
-  test-windows:
-    name: Test Windows - Python ${{ matrix.python-version }}
-    runs-on: windows-latest
-    needs: cross-compile-windows  # Only run if cross-compilation succeeds
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-          cache-dependency-path: 'pyproject.toml'
-
-      - name: Download Windows libraries
-        uses: actions/download-artifact@v4
-        with:
-          name: libs-windows-cross
-          path: btrack/libs
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
-          python -m pip install napari pyqt5 pytest-cov pytest-qt
-
-      - name: Run tests
-        run: pytest --cov --cov-report=xml
-        env:
-          CI: true
-          GITHUB_ACTIONS: true
-          # Windows-only: Force Qt to render windows offscreen to avoid OpenGL context issues
-          QT_QPA_PLATFORM: ${{ runner.os == 'Windows' && 'offscreen' || '' }}
-          # Force software rendering to avoid OpenGL context issues
-          QT_OPENGL: software
-          # Disable napari GUI in headless environment
           NAPARI_APPLICATION_IPY_INTERACTIVE: false
 
       - name: Upload coverage

@@ -5,6 +5,8 @@ API Reference
 
 .. automodapi:: btrack.btypes
 
+.. automodapi:: btrack.config
+
 .. automodapi:: btrack.models
 
 .. automodapi:: btrack.io

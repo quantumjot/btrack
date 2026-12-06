@@ -114,6 +114,15 @@ def create_basic_widgets() -> dict[str, tuple[str, QtWidgets.QWidget]]:
     optimise.setTristate(False)
     widgets["enable_optimisation"] = ("enable optimisation", optimise)
 
+    auto_calibrate = QtWidgets.QCheckBox()
+    auto_calibrate.setChecked(True)
+    auto_calibrate.setToolTip(
+        "Automatically calibrate motion and hypothesis scales from the detections "
+        "using btrack.config.estimate_config."
+    )
+    auto_calibrate.setTristate(False)
+    widgets["auto_calibrate"] = ("auto-calibrate", auto_calibrate)
+
     return widgets
 
 

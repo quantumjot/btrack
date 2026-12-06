@@ -52,37 +52,33 @@ def test_missing_process_covariance_motion_model():
     with open(CONFIG_FILE, "r") as config_file:
         config = json.load(config_file)["TrackerConfig"]
 
-    # delete the G matrix
-    del config["MotionModel"]["G"]
+    # delete both G and Q matrices if present
+    config["MotionModel"].pop("G", None)
+    config["MotionModel"].pop("Q", None)
 
     with pytest.raises(ValueError):
         _ = utils.read_motion_model(config)
 
 
 def test_specifying_process_covariance_Q_motion_model():
-    """Test specifying process covariance in motion model using Q."""
+    """Test specifying process covariance in motion model using Q vs G."""
     with open(CONFIG_FILE, "r") as config_file:
         config = json.load(config_file)["TrackerConfig"]
 
-    assert "G" in config["MotionModel"]
-    assert "Q" not in config["MotionModel"]
+    assert "Q" in config["MotionModel"]
+    model_q = utils.read_motion_model(config)
+    assert model_q.Q is not None
+    assert model_q.Q.shape == (model_q.states, model_q.states)
 
-    model = utils.read_motion_model(config)
-
-    # delete the G matrix
+    # Also verify specifying G computes Q = G.T @ G
     test_config = dict(config)
-    sigma = test_config["MotionModel"]["G"]["sigma"]
-    del test_config["MotionModel"]["G"]
-
-    # create a test configuration specifying a Q matrix instead of a G matrix
-    test_config["MotionModel"]["Q"] = {
-        "sigma": sigma,
-        "matrix": (model.Q.ravel() / sigma).tolist(),
+    test_config["MotionModel"] = dict(config["MotionModel"])
+    test_config["MotionModel"].pop("Q", None)
+    test_config["MotionModel"]["G"] = {
+        "sigma": 15.0,
+        "matrix": [0.5, 0.5, 0.5, 1, 1, 1],
     }
 
-    assert "G" not in test_config["MotionModel"]
-    assert "Q" in test_config["MotionModel"]
-
-    test_model = utils.read_motion_model(test_config)
-
-    np.testing.assert_equal(model.Q, test_model.Q)
+    model_g = utils.read_motion_model(test_config)
+    expected_g = np.asarray([[0.5, 0.5, 0.5, 1.0, 1.0, 1.0]]) * 15.0
+    np.testing.assert_equal(model_g.Q, expected_g.T @ expected_g)

@@ -7,18 +7,22 @@ Installing the latest development version
 
 .. |Python| image:: https://img.shields.io/pypi/pyversions/btrack
 
-``btrack`` has been tested with |Python| on ``x86_64`` ``macos>=11``,
-``ubuntu>=20.04`` and ``windows>=10.0.17763``.
-The tracker and hypothesis engine are mostly written in C++ with a Python wrapper.
+``btrack`` has been tested with |Python| on ``macos``, ``ubuntu`` and ``windows``.
+The tracker and hypothesis engine are written in Rust (``crates/btrack_core``) with a Python wrapper via PyO3.
 
-If you would rather install the latest development version, and/or compile directly from source, you can clone and install from this repo:
+If you would rather install the latest development version, and/or compile directly from source, you will need a `Rust toolchain <https://rustup.rs>`__ (``cargo`` and ``rustc``). Installing with ``pip`` compiles the Rust core extension (``_btrack_core``) automatically via ``setuptools-rust``:
 
 .. code:: sh
 
     git clone https://github.com/quantumjot/btrack.git
     cd btrack
-    ./build.sh
     pip install -e .
+
+To run the Rust core unit tests directly:
+
+.. code:: sh
+
+    cargo test -p btrack_core
 
 If developing the documentation then run the following
 

@@ -26,16 +26,26 @@ We developed `btrack` for cell tracking in time-lapse microscopy data.
 
 ## Installation
 
-`btrack` has been tested with ![Python](https://img.shields.io/pypi/pyversions/btrack) (Python 3.9-3.13)
-on `x86_64` `macos>=11`, `ubuntu>=20.04` and `windows>=10.0.17763`.
-Note that `btrack<=0.5.0` was built against earlier versions of
-[Eigen](https://eigen.tuxfamily.org) which used `C++11`, as of `btrack>=0.5.1`
-it is now built against `C++17`.
-
 ### Installing the latest stable version
 
 ```sh
 pip install btrack
+```
+
+### Installing from source (Rust core)
+
+Building from source requires a [Rust toolchain](https://rustup.rs) (`cargo` and `rustc`). Installing with `pip` compiles the Rust core extension (`_btrack_core`) automatically via `setuptools-rust`:
+
+```sh
+git clone https://github.com/quantumjot/btrack.git
+cd btrack
+pip install .
+```
+
+To run the Rust core unit tests directly:
+
+```sh
+cargo test -p btrack_core
 ```
 
 ## Usage examples
@@ -46,11 +56,6 @@ Visit [btrack documentation](https://btrack.readthedocs.io) to learn how to use 
 
 We provide integration with Napari, including a plugin for graph visualization, [arboretum](https://btrack.readthedocs.io/en/latest/user_guide/napari.html).
 
-
-[![CellTracking](http://lowe.cs.ucl.ac.uk/images/youtube.png)](https://youtu.be/EjqluvrJGCg)  
-*Video of tracking, showing automatic lineage determination*
-
-
 <img src="https://user-images.githubusercontent.com/8217795/225356392-6eb4b68c-eda5-4b96-af50-76930fa45e9d.png" width="700" />
 
 
@@ -58,7 +63,7 @@ We provide integration with Napari, including a plugin for graph visualization, 
 
 ## Development
 
-The tracker and hypothesis engine are mostly written in C++ with a Python wrapper.
+The tracker and hypothesis engine are written in Rust (`crates/btrack_core`) with a Python wrapper via PyO3.
 If you would like to contribute to btrack, you will need to install the latest version from GitHub. Follow the [instructions on our developer guide](https://btrack.readthedocs.io/en/latest/dev_guide).
 
 

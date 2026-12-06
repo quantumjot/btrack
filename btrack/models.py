@@ -3,7 +3,7 @@ from .optimise.hypothesis import H_TYPES, PyHypothesisParams
 
 import numpy as np
 from numpy import typing as npt
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, field_serializer, field_validator, model_validator
 
 __all__ = ["HypothesisModel", "MotionModel", "ObjectModel"]
 
@@ -92,6 +92,8 @@ class MotionModel(BaseModel):
     @field_validator("A", "H", "P", "R", "G", "Q", mode="before")
     @classmethod
     def parse_arrays(cls, v):
+        if v is None:
+            return None
         if isinstance(v, dict):
             m = v.get("matrix", None)
             s = v.get("sigma", 1.0)
@@ -135,6 +137,8 @@ class MotionModel(BaseModel):
     @field_validator("G")
     @classmethod
     def reshape_G(cls, g, info):
+        if g is None:
+            return None
         values = info.data
         shape = (1, values["states"])
         return np.reshape(g, shape)
@@ -142,6 +146,8 @@ class MotionModel(BaseModel):
     @field_validator("Q")
     @classmethod
     def reshape_Q(cls, q, info):
+        if q is None:
+            return None
         values = info.data
         shape = (values["states"], values["states"])
         q = np.reshape(q, shape)
@@ -157,12 +163,13 @@ class MotionModel(BaseModel):
             self.Q = self.G.T @ self.G
         return self
 
+    @field_serializer("A", "H", "P", "G", "Q", "R", when_used="json")
+    def _serialize_ndarray(self, v: npt.NDArray | None):
+        return v.ravel().tolist() if v is not None else None
+
     model_config = {
         "arbitrary_types_allowed": True,
         "validate_assignment": True,
-        "json_encoders": {
-            np.ndarray: lambda x: x.ravel().tolist(),
-        },
     }
 
 
@@ -212,12 +219,13 @@ class ObjectModel(BaseModel):
         shape = (1, values["states"])
         return np.reshape(v, shape)
 
+    @field_serializer("emission", "transition", "start", when_used="json")
+    def _serialize_ndarray(self, v: npt.NDArray):
+        return v.ravel().tolist()
+
     model_config = {
         "arbitrary_types_allowed": True,
         "validate_assignment": True,
-        "json_encoders": {
-            np.ndarray: lambda x: x.ravel().tolist(),
-        },
     }
 
 
@@ -310,7 +318,7 @@ class HypothesisModel(BaseModel):
         return int(h_bin[::-1], 2)
 
     def as_ctype(self) -> PyHypothesisParams:
-        """Return the ctypes representation of the `HypothesisModel`."""
+        """Return the parameters representation of the `HypothesisModel`."""
         h_params = PyHypothesisParams()
         fields = [f[0] for f in h_params._fields_]
 
@@ -324,7 +332,4 @@ class HypothesisModel(BaseModel):
 
     model_config = {
         "validate_assignment": True,
-        "json_encoders": {
-            np.ndarray: lambda x: x.ravel().tolist(),
-        },
     }

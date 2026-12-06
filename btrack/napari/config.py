@@ -84,15 +84,17 @@ class UnscaledTrackerConfig:
         R_sigma = np.max(config.motion_model.R)
         config.motion_model.R /= R_sigma
 
-        # Use only G, not Q. If we use both G and Q, then Q_sigma must be updated
-        # when G_sigma is, and vice-versa
-        # Instead, use G if it exists. If not, determine G from Q, which we can
-        # do because Q = G.T @ G
-        if config.motion_model.G is None:
+        # Preserve decoupled/block-diagonal Q matrices when G is not specified
+        # (instead of reconstructing a rank-1 G.T @ G).
+        if config.motion_model.G is not None:
+            G_sigma = float(np.max(config.motion_model.G))
+            if G_sigma > 0:
+                config.motion_model.G /= G_sigma
+        else:
             assert config.motion_model.Q is not None
-            config.motion_model.G = config.motion_model.Q.diagonal() ** 0.5
-        G_sigma = np.max(config.motion_model.G)
-        config.motion_model.G /= G_sigma
+            G_sigma = float(np.max(config.motion_model.Q) ** 0.5)
+            if G_sigma > 0:
+                config.motion_model.Q /= G_sigma**2
 
         sigmas = Sigmas(
             P=P_sigma,
@@ -110,11 +112,14 @@ class UnscaledTrackerConfig:
         assert scaled_config.motion_model is not None
         scaled_config.motion_model.P *= self.sigmas.P
         scaled_config.motion_model.R *= self.sigmas.R
-        assert scaled_config.motion_model.G is not None
-        scaled_config.motion_model.G *= self.sigmas.G
-        scaled_config.motion_model.Q = (
-            scaled_config.motion_model.G.T @ scaled_config.motion_model.G
-        )
+        if scaled_config.motion_model.G is not None:
+            scaled_config.motion_model.G *= self.sigmas.G
+            scaled_config.motion_model.Q = (
+                scaled_config.motion_model.G.T @ scaled_config.motion_model.G
+            )
+        else:
+            assert scaled_config.motion_model.Q is not None
+            scaled_config.motion_model.Q *= self.sigmas.G**2
 
         return scaled_config
 

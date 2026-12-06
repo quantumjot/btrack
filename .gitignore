@@ -65,3 +65,9 @@ sdist
 target
 user_config.json
 var
+benchmarks/
+benchmark_results/
+scripts/
+RUST_PORT_PLAN.md
+BAYESIAN_UPDATE_ANALYSIS.md
+BAYESIAN_UPDATE_AB_TEST_RESULTS.md

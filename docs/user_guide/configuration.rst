@@ -115,6 +115,67 @@ General tracking configuration options are detailed in :py:class:`btrack.config.
 - ``update_mode`` - The update mode for the tracker. The default option considers all possible combinations of linking objects, so can be slow for very large datasets. See :ref:`update_methods` for more information.
 - ``volume`` - An estimate of the dimensions of the imaging volume, used to define the edges of the field of view for generating hypotheses and labeling tracks as lost.
 
+Automatic & anisotropic calibration
+-----------------------------------
+
+If your dataset uses physical units, anisotropic 3D voxel spacing, or significantly different cell speeds/sizes than the bundled default configuration, you can adapt a configuration automatically:
+
+* :py:func:`btrack.config.scale_config` calibrates the measurement noise ``R`` (and initial covariance ``P``) for anisotropic voxel spacing passed to :py:func:`btrack.utils.segmentation_to_objects`.
+* :py:func:`btrack.config.estimate_config` estimates a scale-adapted :py:class:`btrack.config.TrackerConfig` directly from object localizations (scaling Kalman covariances, ``accuracy``, ``max_search_radius``, and hypothesis spatial scales from inter-frame displacements and cell spacing).
+
+.. code:: python
+
+   import btrack
+
+   scale = (5.0, 1.0, 1.0)  # (Z, Y, X) voxel spacing
+   objects = btrack.utils.segmentation_to_objects(segmentation, scale=scale)
+
+   cfg = btrack.config.load_config(btrack.datasets.cell_config())
+   cfg = btrack.config.estimate_config(objects, base_config=cfg, scale=scale)
+
+   with btrack.BayesianTracker() as tracker:
+       tracker.configure(cfg)
+       tracker.append(objects)
+       tracker.track()
+       tracker.optimize()
+
+You can also save an auto-calibrated configuration to JSON as a starting point for manual fine-tuning:
+
+.. code:: python
+
+   btrack.config.save_config("my_config.json", cfg)
+
+Parameter tuning guide
+----------------------
+
+If you need to fine-tune a configuration beyond ``estimate_config``, start by checking the Stage 1 tracks (before calling ``optimize()``) and then adjust Stage 2 hypothesis parameters using the table below:
+
+.. list-table:: Common symptoms and parameters to adjust
+   :header-rows: 1
+   :widths: 30 30 40
+
+   * - Symptom
+     - Parameters
+     - Adjustment
+   * - Fragmented tracks or fast-moving cells dropped
+     - ``max_search_radius``, ``accuracy``, ``Q`` (or ``G``), ``prob_not_assign``
+     - Increase ``max_search_radius``, ``accuracy``, and process noise ``Q``; lower ``prob_not_assign`` if valid links are marked lost.
+   * - Identity swaps in crowded fields
+     - ``accuracy``, ``dist_thresh``, ``Q`` / ``R``, ``tracking_updates``
+     - Lower ``accuracy`` and ``dist_thresh``; tighten ``Q``/``R``; optionally add standardized ``VISUAL`` features with ``feature_concentration`` around ``0.5``.
+   * - Gaps from missed segmentations not closed
+     - ``max_lost``, ``time_thresh``, ``lambda_time``, ``lambda_link``
+     - Increase ``max_lost`` (Stage 1) and ``time_thresh`` / ``lambda_time`` / ``lambda_link`` (Stage 2).
+   * - Missed or false cell divisions
+     - ``hypotheses``, ``dist_thresh``, ``lambda_branch``
+     - Ensure ``"P_branch"`` is in ``hypotheses``; increase ``dist_thresh`` and ``lambda_branch`` to allow wider daughter separation, or decrease them to make branching stricter.
+   * - Anisotropic 3D tracks break along Z
+     - ``scale``, ``R``, ``P``
+     - Pass ``scale=(sz, sy, sx)`` to ``segmentation_to_objects`` and calibrate with ``scale_config`` or ``estimate_config`` so Z quantization noise is reflected in ``R``.
+   * - Slow global optimization or 60s timeout
+     - ``dist_thresh``, ``time_thresh``, ``update_method``
+     - Reduce ``dist_thresh`` and ``time_thresh`` to prune unlikely hypotheses; use ``BayesianUpdates.APPROXIMATE`` for >1,000 objects per frame.
+
 Tips and warnings
 -----------------
 

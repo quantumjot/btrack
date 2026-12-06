@@ -115,6 +115,30 @@ General tracking configuration options are detailed in :py:class:`btrack.config.
 - ``update_mode`` - The update mode for the tracker. The default option considers all possible combinations of linking objects, so can be slow for very large datasets. See :ref:`update_methods` for more information.
 - ``volume`` - An estimate of the dimensions of the imaging volume, used to define the edges of the field of view for generating hypotheses and labeling tracks as lost.
 
+Automatic & anisotropic calibration
+-----------------------------------
+
+If your dataset uses physical units, anisotropic 3D voxel spacing, or significantly different cell speeds/sizes than the bundled default configuration, you can adapt a configuration automatically:
+
+* :py:func:`btrack.config.scale_config` calibrates the measurement noise ``R`` (and initial covariance ``P``) for anisotropic voxel spacing passed to :py:func:`btrack.utils.segmentation_to_objects`.
+* :py:func:`btrack.config.estimate_config` estimates a scale-adapted :py:class:`btrack.config.TrackerConfig` directly from object localizations (scaling Kalman covariances, ``accuracy``, ``max_search_radius``, and hypothesis spatial scales from inter-frame displacements and cell spacing).
+
+.. code:: python
+
+   import btrack
+
+   scale = (5.0, 1.0, 1.0)  # (Z, Y, X) voxel spacing
+   objects = btrack.utils.segmentation_to_objects(segmentation, scale=scale)
+
+   cfg = btrack.config.load_config(btrack.datasets.cell_config())
+   cfg = btrack.config.estimate_config(objects, base_config=cfg, scale=scale)
+
+   with btrack.BayesianTracker() as tracker:
+       tracker.configure(cfg)
+       tracker.append(objects)
+       tracker.track()
+       tracker.optimize()
+
 Tips and warnings
 -----------------
 

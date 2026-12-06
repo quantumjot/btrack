@@ -534,9 +534,17 @@ class BayesianTracker:
         # now get all of the hypotheses
         return [self._lib.get_hypothesis(self._engine, h) for h in range(n_hypotheses)]
 
-    def optimize(self, **kwargs):
+    def optimize(
+        self,
+        options: dict | None = None,
+        **kwargs,
+    ) -> list[hypothesis.Hypothesis]:
         """Proxy for `optimise` for our American friends ;)"""
-        return self.optimise(options=kwargs)
+        if options is None and kwargs:
+            options = kwargs
+        elif options is not None and kwargs:
+            options = {**options, **kwargs}
+        return self.optimise(options=options)
 
     def optimise(self, options: dict | None = None) -> list[hypothesis.Hypothesis]:
         """Optimize the tracks.

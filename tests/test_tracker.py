@@ -1,3 +1,6 @@
+import btrack
+import btrack.datasets
+
 from ._utils import (
     TEST_DATA_PATH,
     full_tracker_example,
@@ -108,3 +111,20 @@ def test_tracker_candidate_graph(test_real_objects, store_graph):
 
     # graph should contain edges
     assert bool(edges) == store_graph, f"Found {len(edges)} edges in candidate graph."
+
+
+def test_optimize_signature_matches_optimise(test_real_objects):
+    """Test that `optimize()` accepts `options=` and positional `options` (#432)."""
+    with btrack.BayesianTracker(verbose=False) as tracker:
+        tracker.configure(btrack.datasets.cell_config())
+        tracker.append(test_real_objects)
+        tracker.track()
+        res_kw = tracker.optimize(options={"tm_lim": 60_000})
+        assert len(res_kw) > 0
+
+    with btrack.BayesianTracker(verbose=False) as tracker:
+        tracker.configure(btrack.datasets.cell_config())
+        tracker.append(test_real_objects)
+        tracker.track()
+        res_pos = tracker.optimize({"tm_lim": 60_000})
+        assert len(res_pos) == len(res_kw)

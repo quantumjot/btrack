@@ -156,9 +156,13 @@ class NodeProcessor:
         if len(scale) != segmentation.ndim:
             raise ValueError(f"Scale dimensions do not match segmentation: {scale}.")
 
-        centroids = list(
-            zip(*[getattr(props[idx], self.centroid_type) for idx in range(num_nodes)])
-        )[::-1]
+        raw_centroids = []
+        for idx in range(num_nodes):
+            c = getattr(props[idx], self.centroid_type)
+            if self.centroid_type == "weighted_centroid" and not np.all(np.isfinite(c)):
+                c = props[idx].centroid
+            raw_centroids.append(c)
+        centroids = list(zip(*raw_centroids))[::-1]
         centroid_dims = ["x", "y", "z"][: segmentation.ndim]
 
         coords = {
@@ -176,9 +180,9 @@ class NodeProcessor:
             _class_id = regionprops_table(
                 labeled,
                 intensity_image=segmentation,
-                properties=("max_intensity",),
+                properties=("intensity_max",),
             )
-            nodes["class_id"] = _class_id["max_intensity"]
+            nodes["class_id"] = _class_id["intensity_max"]
 
         return nodes
 

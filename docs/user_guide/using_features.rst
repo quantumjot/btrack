@@ -10,7 +10,7 @@ By default, ``btrack`` uses a :py:class:`btrack.models.MotionModel` to make pred
 However, it is also possible to utilise other features, such as those derived from image data or segmentations during the Bayesian update step.
 
 .. warning::
-  The tracking update makes no assumption about the features being normalised. You should take this into account when designing features to be used for tracking, either by normalising them before tracking, or by using features that fall in a defined range.
+  When visual updates are enabled, ``btrack`` scores appearance similarity using a normalized Gaussian Bayes factor (``exp(kappa * (1.0 - mse))`` controlled by ``feature_concentration``). The tracking update does not normalize features automatically, so you should z-score standardize scalar ``regionprops`` features (e.g. ``area``, ``intensity_mean``) before tracking so all features contribute on a comparable scale.
 
 
 Adding features to objects
@@ -28,8 +28,8 @@ The built-in function :py:meth:`btrack.utils.segmentation_to_objects` uses ``reg
   # features to be calculated from image data
   FEATURES = [
     "area",
-    "major_axis_length",
-    "minor_axis_length",
+    "axis_major_length",
+    "axis_minor_length",
     "orientation",
     "solidity",
   ]
@@ -38,6 +38,15 @@ The built-in function :py:meth:`btrack.utils.segmentation_to_objects` uses ``reg
     segmentation,
     properties=tuple(FEATURES),
   )
+
+  # z-score standardize scalar features for the Gaussian visual Bayes factor
+  SCALED_FEATURES = [f"z_{f}" for f in FEATURES]
+  for feat, z_feat in zip(FEATURES, SCALED_FEATURES):
+    vals = np.array([float(o.properties[feat]) for o in objects])
+    std = float(np.std(vals)) or 1.0
+    mean = float(np.mean(vals))
+    for o, v in zip(objects, vals):
+      o.properties[z_feat] = (v - mean) / std
 
 
 Adding your own features to an object
@@ -75,8 +84,8 @@ will return a table (assuming use of a Jupyter Notebook):
          - states
          - label
          - area
-         - major_axis_length
-         - minor_axis_length
+         - axis_major_length
+         - axis_minor_length
          - orientation
          - solidity
        * - 0
@@ -101,15 +110,6 @@ When running the tracking step, all that is required is to pass the list of feat
 
 .. code:: python
 
-  # features to be used for tracking updates
-  FEATURES = [
-    "area",
-    "major_axis_length",
-    "minor_axis_length",
-    "orientation",
-    "solidity",
-  ]
-
   TRACKING_UPDATES = [
     "motion",
     "visual",
@@ -121,8 +121,9 @@ When running the tracking step, all that is required is to pass the list of feat
     # configure the tracker using a config file
     tracker.configure('/path/to/your/models/cell_config.json')
 
-    # set up the features to use as a list
-    tracker.features = FEATURES
+    # set up the standardized features and visual concentration (kappa)
+    tracker.features = SCALED_FEATURES
+    tracker.feature_concentration = 0.5
 
     # append the objects to be tracked
     tracker.append(objects)

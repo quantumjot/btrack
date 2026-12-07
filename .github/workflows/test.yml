@@ -105,4 +105,4 @@ jobs:
           NAPARI_APPLICATION_IPY_INTERACTIVE: false
 
       - name: Upload coverage
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v6

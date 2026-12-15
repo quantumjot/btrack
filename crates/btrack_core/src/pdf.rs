@@ -223,14 +223,15 @@ pub fn feature_norm(f: &[f64]) -> f64 {
     f.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }
 
-/// Computes a normalized Gaussian Bayesian likelihood ratio (Bayes factor) for
+/// Computes a heavy-tailed Gaussian Bayesian likelihood ratio (Bayes factor) for
 /// standardized scalar features:
-/// `exp(kappa * (1.0 - mean_squared_diff(f1, f2)))`.
+/// `exp(kappa * (1.0 - 2.0 * mse / (1.0 + mse)))`.
 ///
 /// * Matching features (`mse < 1.0`) yield a Bayes factor `> 1.0` (evidence *for* linking),
 ///   avoiding the systematic bias toward `lost` of unnormalized densities `<= 1.0`.
 /// * Neutral crossover at `mse == 1.0` yields `1.0`.
-/// * Mismatched features (`mse > 1.0`) yield `< 1.0` (evidence *against* linking).
+/// * Mismatched features (`mse > 1.0`) yield `< 1.0` (evidence *against* linking), with
+///   saturation in `(-kappa, +kappa]` so single-frame outliers cannot overpower motion.
 /// * Missing or mismatched-length features return `1.0` (neutral evidence).
 #[inline]
 pub fn gaussian_feature_bayes_factor(f1: &[f64], f2: &[f64], kappa: f64) -> f64 {

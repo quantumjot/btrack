@@ -405,11 +405,7 @@ impl BayesianTracker {
                         obj.features.as_slice(),
                         self.config.feature_concentration,
                     );
-                    if self.config.use_motion_features {
-                        ratio *= ratio_visual;
-                    } else {
-                        ratio *= ratio_visual / p_not_assign_spatial;
-                    }
+                    ratio *= ratio_visual;
                 }
 
                 col_slice[row] = ratio;
@@ -559,11 +555,7 @@ impl BayesianTracker {
                         obj.features.as_slice(),
                         self.config.feature_concentration,
                     );
-                    if self.config.use_motion_features {
-                        ratio *= ratio_visual;
-                    } else {
-                        ratio *= ratio_visual / p_not_assign_spatial;
-                    }
+                    ratio *= ratio_visual;
                 }
 
                 belief[(idx, col)] = ratio;
@@ -689,11 +681,7 @@ impl BayesianTracker {
                             obj.features.as_slice(),
                             self.config.feature_concentration,
                         );
-                        if self.config.use_motion_features {
-                            ratio *= ratio_visual;
-                        } else {
-                            ratio *= ratio_visual / p_not_assign_spatial;
-                        }
+                        ratio *= ratio_visual;
                     }
 
                     sum_lambda += ratio;
@@ -1181,5 +1169,37 @@ mod tests {
             belief_active[(0, 0)],
             belief_crowded[(0, 0)]
         );
+    }
+
+    #[test]
+    fn test_visual_feature_ema_preserves_scale_and_rejects_mismatch() {
+        let mm = test_motion_model();
+        let mut cfg = TrackerConfig::default();
+        cfg.use_motion_features = false;
+        cfg.use_visual_features = true;
+        cfg.feature_concentration = 2.0;
+
+        // 1. High-magnitude identical features ([3.0, 3.0, 3.0]) must link cleanly
+        //    (previously L2-normalizing feature_ema penalized identical bright/large cells).
+        let mut tracker = BayesianTracker::new(mm.clone(), cfg.clone());
+        let mut obj0 = TrackObject::new(1, 10.0, 10.0, 0.0, 0);
+        obj0.features = nalgebra::DVector::from_vec(vec![3.0, 3.0, 3.0]);
+        let mut obj1 = TrackObject::new(2, 12.0, 10.0, 0.0, 1);
+        obj1.features = nalgebra::DVector::from_vec(vec![3.0, 3.0, 3.0]);
+        tracker.append(vec![obj0, obj1]);
+        let info = tracker.track_all().unwrap();
+        assert_eq!(info.n_tracks, 1, "Identical high-magnitude features must link");
+        assert!((tracker.manager.tracks[0].feature_ema[0] - 3.0).abs() < 1e-12);
+
+        // 2. Strongly mismatched 1D scalar features ([0.1] vs [3.0]) must NOT link in visual-only mode
+        //    (previously L2-normalization collapsed both to [+1.0] and /p_not_assign inflated by 100x).
+        let mut tracker_mm = BayesianTracker::new(mm, cfg);
+        let mut a0 = TrackObject::new(1, 10.0, 10.0, 0.0, 0);
+        a0.features = nalgebra::DVector::from_vec(vec![0.1]);
+        let mut a1 = TrackObject::new(2, 10.5, 10.0, 0.0, 1);
+        a1.features = nalgebra::DVector::from_vec(vec![3.0]);
+        tracker_mm.append(vec![a0, a1]);
+        let info_mm = tracker_mm.track_all().unwrap();
+        assert_eq!(info_mm.n_tracks, 2, "Mismatched 1D scalar features must not link");
     }
 }

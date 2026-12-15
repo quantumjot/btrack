@@ -247,7 +247,11 @@ pub fn gaussian_feature_bayes_factor(f1: &[f64], f2: &[f64], kappa: f64) -> f64 
         })
         .sum();
     let mse = sq_sum / (f1.len() as f64);
-    (kappa * (1.0 - mse)).exp()
+    // Heavy-tailed saturation maps mse in [0, inf) smoothly to [0, 2) with exact fixed points
+    // at 0 -> 0 and 1 -> 1, preventing single-frame segmentation outliers from overpowering
+    // the Kalman motion likelihood.
+    let bounded_mse = (2.0 * mse) / (1.0 + mse);
+    (kappa * (1.0 - bounded_mse)).exp()
 }
 
 /// Computes an isotropic Gaussian feature likelihood ratio:

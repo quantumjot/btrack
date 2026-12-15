@@ -279,11 +279,38 @@ impl BayesianTracker {
         Ok(self.statistics.clone())
     }
 
+    /// Computes local spatial clutter probability inside the reference box `(2 * accuracy)^D`
+    /// given `n_near` observations within `max_search_radius` of the predicted track position.
+    #[inline]
+    fn local_clutter_prob(&self, n_near: usize, is_2d: bool) -> f64 {
+        if n_near <= 1 {
+            return 0.0;
+        }
+        let two_a = (2.0 * self.config.accuracy).max(1e-12);
+        let r = self.config.max_search_radius.max(1e-12);
+        let others = (n_near - 1) as f64;
+        if is_2d {
+            (others * two_a * two_a) / (std::f64::consts::PI * r * r)
+        } else {
+            (others * two_a * two_a * two_a) / ((4.0 / 3.0) * std::f64::consts::PI * r * r * r)
+        }
+    }
+
+    /// Geometric prior survival/detection odds decay for tracks missing for `lost` consecutive frames.
+    #[inline]
+    fn lost_prior_weight(lost: usize) -> f64 {
+        if lost == 0 {
+            1.0
+        } else {
+            0.5_f64.powi(lost.min(30) as i32)
+        }
+    }
+
     /// Computes full exact belief matrix for all active tracks and candidate observations
     /// using closed-form symmetric categorical Bayesian updates (order-invariant).
     ///
     /// For each active tracklet $k$ and candidate observation $i \in \{0, \dots, M-1\}$:
-    /// $$\Lambda_i = \lambda_i^{\text{motion}} \times \lambda_i^{\text{visual}}, \quad \Lambda_{\text{lost}} = 1.0$$
+    /// $$\Lambda_i = w_{\text{prior}}(\text{lost}_k) \times \lambda_i^{\text{motion}} \times \lambda_i^{\text{visual}}, \quad \Lambda_{\text{lost}} = 1.0$$
     ///
     /// The posterior distribution over mutually exclusive linkages is evaluated in $\mathcal{O}(M)$ time:
     /// $$P(H_i \mid Z) = \frac{\Lambda_i}{1.0 + \sum_j \Lambda_j}, \quad P(H_{\text{lost}} \mid Z) = \frac{1.0}{1.0 + \sum_j \Lambda_j}$$
@@ -298,8 +325,13 @@ impl BayesianTracker {
 
         let obj_positions: Vec<[f64; 3]> = new_objects.iter().map(|o| [o.x, o.y, o.z]).collect();
 
-        let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
         let is_2d = self.volume.is_2d();
+        let p_not_assign_spatial = if is_2d {
+            self.config.prob_not_assign.max(1e-99)
+        } else {
+            self.config.prob_not_assign.max(1e-99).powf(1.5).max(1e-99)
+        };
+        let r_sq = self.config.max_search_radius * self.config.max_search_radius;
         let col_len = n_obs + 1;
 
         let compute_col = |col: usize, col_slice: &mut [f64]| {
@@ -317,6 +349,27 @@ impl BayesianTracker {
                 (None, 0)
             };
 
+            let p_clutter = if let Some(ref gp) = gauss_params {
+                let mut n_near = 0usize;
+                for pos in &obj_positions {
+                    let dx = pos[0] - gp.mu[0];
+                    let dy = pos[1] - gp.mu[1];
+                    let d2 = if is_2d {
+                        dx * dx + dy * dy
+                    } else {
+                        let dz = pos[2] - gp.mu[2];
+                        dx * dx + dy * dy + dz * dz
+                    };
+                    if d2 <= r_sq {
+                        n_near += 1;
+                    }
+                }
+                p_not_assign_spatial * (1.0 + self.local_clutter_prob(n_near, is_2d))
+            } else {
+                p_not_assign_spatial
+            };
+            let prior_w = Self::lost_prior_weight(trk.lost);
+
             let last_features = if self.config.use_visual_features {
                 if !trk.feature_ema.is_empty() {
                     Some(trk.feature_ema.as_slice())
@@ -330,7 +383,7 @@ impl BayesianTracker {
             let mut sum_lambda = 0.0;
 
             for (row, obj) in new_objects.iter().enumerate() {
-                let mut ratio = 1.0;
+                let mut ratio = prior_w;
 
                 if let Some(ref gp) = gauss_params {
                     let mut prob_assign = multivariate_gaussian_likelihood(gp, &obj_positions[row]);
@@ -343,7 +396,7 @@ impl BayesianTracker {
                         prob_assign = 0.0;
                     }
 
-                    ratio *= prob_assign / p_not_assign_spatial;
+                    ratio *= prob_assign / p_clutter;
                 }
 
                 if let Some(lf) = last_features {
@@ -409,8 +462,13 @@ impl BayesianTracker {
 
         let obj_positions: Vec<[f64; 3]> = new_objects.iter().map(|o| [o.x, o.y, o.z]).collect();
 
-        let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
         let is_2d = self.volume.is_2d();
+        let p_not_assign_spatial = if is_2d {
+            self.config.prob_not_assign.max(1e-99)
+        } else {
+            self.config.prob_not_assign.max(1e-99).powf(1.5).max(1e-99)
+        };
+        let r_sq = self.config.max_search_radius * self.config.max_search_radius;
 
         for (col, &trk_idx) in self.active_indices.iter().enumerate() {
             let trk = &self.manager.tracks[trk_idx];
@@ -438,6 +496,28 @@ impl BayesianTracker {
                 continue;
             }
 
+            let p_clutter = if let Some(ref gp) = gauss_params {
+                let mut n_near = 0usize;
+                for &idx in &neighbors {
+                    let pos = &obj_positions[idx];
+                    let dx = pos[0] - gp.mu[0];
+                    let dy = pos[1] - gp.mu[1];
+                    let d2 = if is_2d {
+                        dx * dx + dy * dy
+                    } else {
+                        let dz = pos[2] - gp.mu[2];
+                        dx * dx + dy * dy + dz * dz
+                    };
+                    if d2 <= r_sq {
+                        n_near += 1;
+                    }
+                }
+                p_not_assign_spatial * (1.0 + self.local_clutter_prob(n_near, is_2d))
+            } else {
+                p_not_assign_spatial
+            };
+            let prior_w = Self::lost_prior_weight(trk.lost);
+
             let last_features = if self.config.use_visual_features {
                 if !trk.feature_ema.is_empty() {
                     Some(trk.feature_ema.as_slice())
@@ -457,7 +537,7 @@ impl BayesianTracker {
 
             for &idx in &neighbors {
                 let obj = &new_objects[idx];
-                let mut ratio = 1.0;
+                let mut ratio = prior_w;
 
                 if let Some(ref gp) = gauss_params {
                     let mut prob_assign = multivariate_gaussian_likelihood(gp, &obj_positions[idx]);
@@ -470,7 +550,7 @@ impl BayesianTracker {
                         prob_assign = 0.0;
                     }
 
-                    ratio *= prob_assign / p_not_assign_spatial;
+                    ratio *= prob_assign / p_clutter;
                 }
 
                 if let Some(lf) = last_features {
@@ -514,110 +594,140 @@ impl BayesianTracker {
 
         let obj_positions: Vec<[f64; 3]> = new_objects.iter().map(|o| [o.x, o.y, o.z]).collect();
 
-        let p_not_assign_spatial = self.config.prob_not_assign.max(1e-99);
         let is_2d = self.volume.is_2d();
+        let p_not_assign_spatial = if is_2d {
+            self.config.prob_not_assign.max(1e-99)
+        } else {
+            self.config.prob_not_assign.max(1e-99).powf(1.5).max(1e-99)
+        };
         let max_r = self.config.max_search_radius;
+        let r_sq = max_r * max_r;
 
-        // Per-column result: (inv_s = p_lost, best_obs_if_gt_lost, Vec<(LapEdge, ratio)>)
-        let eval_col = |col: usize| -> (f64, Option<usize>, Vec<(LapEdge, f64)>) {
-            let trk_idx = self.active_indices[col];
-            let trk = &self.manager.tracks[trk_idx];
+        let col_results: Vec<(f64, Option<usize>, Vec<(LapEdge, f64)>)> = {
+            // Per-column result: (inv_s = p_lost, best_obs_if_gt_lost, Vec<(LapEdge, ratio)>)
+            let eval_col = |col: usize| -> (f64, Option<usize>, Vec<(LapEdge, f64)>) {
+                let trk_idx = self.active_indices[col];
+                let trk = &self.manager.tracks[trk_idx];
 
-            let (gauss_params, last_label, query_pos) = if self.config.use_motion_features {
-                let pred = trk.predict();
-                let label = trk.track.last().map(|o| o.label).unwrap_or(0);
-                let pred_pos = pred.position();
-                (
-                    Some(precompute_gaussian_params(&pred, self.config.accuracy, is_2d)),
-                    label,
-                    pred_pos,
-                )
-            } else {
-                (None, 0, trk.position())
-            };
-
-            let neighbors = bin.get_near(&query_pos);
-            if neighbors.is_empty() {
-                return (1.0, None, Vec::new());
-            }
-
-            let last_features = if self.config.use_visual_features {
-                if !trk.feature_ema.is_empty() {
-                    Some(trk.feature_ema.as_slice())
+                let (gauss_params, last_label, query_pos) = if self.config.use_motion_features {
+                    let pred = trk.predict();
+                    let label = trk.track.last().map(|o| o.label).unwrap_or(0);
+                    let pred_pos = pred.position();
+                    (
+                        Some(precompute_gaussian_params(&pred, self.config.accuracy, is_2d)),
+                        label,
+                        pred_pos,
+                    )
                 } else {
-                    Some(trk.track.last().unwrap().features.as_slice())
+                    (None, 0, trk.position())
+                };
+
+                let neighbors = bin.get_near(&query_pos);
+                if neighbors.is_empty() {
+                    return (1.0, None, Vec::new());
                 }
-            } else {
-                None
-            };
 
-            let mut sum_lambda = 0.0;
-            let mut col_edges: Vec<(LapEdge, f64)> = Vec::new();
-            let mut best_obs: Option<usize> = None;
-            let mut best_ratio = 1.0; // threshold > 1.0 corresponds to p_obs > p_lost
-
-            for &idx in &neighbors {
-                let obj = &new_objects[idx];
-                let mut ratio = 1.0;
-
-                if let Some(ref gp) = gauss_params {
-                    let mut prob_assign = multivariate_gaussian_likelihood(gp, &obj_positions[idx]);
-
-                    if self.config.disallow_metaphase_anaphase_linking
-                        && (last_label == ObjectStateLabel::Metaphase as u32
-                            || last_label == ObjectStateLabel::Prometaphase as u32)
-                        && obj.label == ObjectStateLabel::Anaphase as u32
-                    {
-                        prob_assign = 0.0;
+                let p_clutter = if let Some(ref gp) = gauss_params {
+                    let mut n_near = 0usize;
+                    for &idx in &neighbors {
+                        let pos = &obj_positions[idx];
+                        let dx = pos[0] - gp.mu[0];
+                        let dy = pos[1] - gp.mu[1];
+                        let d2 = if is_2d {
+                            dx * dx + dy * dy
+                        } else {
+                            let dz = pos[2] - gp.mu[2];
+                            dx * dx + dy * dy + dz * dz
+                        };
+                        if d2 <= r_sq {
+                            n_near += 1;
+                        }
                     }
+                    p_not_assign_spatial * (1.0 + self.local_clutter_prob(n_near, is_2d))
+                } else {
+                    p_not_assign_spatial
+                };
+                let prior_w = Self::lost_prior_weight(trk.lost);
 
-                    ratio *= prob_assign / p_not_assign_spatial;
-                }
-
-                if let Some(lf) = last_features {
-                    let ratio_visual = gaussian_feature_bayes_factor(
-                        lf,
-                        obj.features.as_slice(),
-                        self.config.feature_concentration,
-                    );
-                    if self.config.use_motion_features {
-                        ratio *= ratio_visual;
+                let last_features = if self.config.use_visual_features {
+                    if !trk.feature_ema.is_empty() {
+                        Some(trk.feature_ema.as_slice())
                     } else {
-                        ratio *= ratio_visual / p_not_assign_spatial;
+                        Some(trk.track.last().unwrap().features.as_slice())
                     }
-                }
+                } else {
+                    None
+                };
 
-                sum_lambda += ratio;
+                let mut sum_lambda = 0.0;
+                let mut col_edges: Vec<(LapEdge, f64)> = Vec::new();
+                let mut best_obs: Option<usize> = None;
+                let mut best_ratio = 1.0; // threshold > 1.0 corresponds to p_obs > p_lost
 
-                // p_obs > p_lost <=> ratio > 1.0
-                if ratio > 1.0 {
-                    let dist = (query_pos - obj.position()).norm();
-                    if dist <= max_r {
-                        col_edges.push((
-                            LapEdge {
-                                track: col,
-                                obs: idx,
-                                obs_pos: obj_positions[idx],
-                                delta_cost: -ratio.ln(),
-                            },
-                            ratio,
-                        ));
-                        if ratio > best_ratio {
-                            best_ratio = ratio;
-                            best_obs = Some(idx);
+                for &idx in &neighbors {
+                    let obj = &new_objects[idx];
+                    let mut ratio = prior_w;
+
+                    if let Some(ref gp) = gauss_params {
+                        let mut prob_assign =
+                            multivariate_gaussian_likelihood(gp, &obj_positions[idx]);
+
+                        if self.config.disallow_metaphase_anaphase_linking
+                            && (last_label == ObjectStateLabel::Metaphase as u32
+                                || last_label == ObjectStateLabel::Prometaphase as u32)
+                            && obj.label == ObjectStateLabel::Anaphase as u32
+                        {
+                            prob_assign = 0.0;
+                        }
+
+                        ratio *= prob_assign / p_clutter;
+                    }
+
+                    if let Some(lf) = last_features {
+                        let ratio_visual = gaussian_feature_bayes_factor(
+                            lf,
+                            obj.features.as_slice(),
+                            self.config.feature_concentration,
+                        );
+                        if self.config.use_motion_features {
+                            ratio *= ratio_visual;
+                        } else {
+                            ratio *= ratio_visual / p_not_assign_spatial;
+                        }
+                    }
+
+                    sum_lambda += ratio;
+
+                    // p_obs > p_lost <=> ratio > 1.0
+                    if ratio > 1.0 {
+                        let dist = (query_pos - obj.position()).norm();
+                        if dist <= max_r {
+                            col_edges.push((
+                                LapEdge {
+                                    track: col,
+                                    obs: idx,
+                                    obs_pos: obj_positions[idx],
+                                    delta_cost: -ratio.ln(),
+                                },
+                                ratio,
+                            ));
+                            if ratio > best_ratio {
+                                best_ratio = ratio;
+                                best_obs = Some(idx);
+                            }
                         }
                     }
                 }
+
+                let inv_s = 1.0 / (1.0 + sum_lambda);
+                (inv_s, best_obs, col_edges)
+            };
+
+            if n_active >= 64 {
+                (0..n_active).into_par_iter().map(eval_col).collect()
+            } else {
+                (0..n_active).map(eval_col).collect()
             }
-
-            let inv_s = 1.0 / (1.0 + sum_lambda);
-            (inv_s, best_obs, col_edges)
-        };
-
-        let col_results: Vec<(f64, Option<usize>, Vec<(LapEdge, f64)>)> = if n_active >= 64 {
-            (0..n_active).into_par_iter().map(eval_col).collect()
-        } else {
-            (0..n_active).map(eval_col).collect()
         };
         self.statistics.t_update_belief = t_belief.elapsed().as_secs_f32() * 1000.0;
 
@@ -1027,5 +1137,49 @@ mod tests {
             let ids_a: Vec<i64> = ta.track.iter().map(|o| o.id).collect();
             assert_eq!(ids_e, ids_a);
         }
+    }
+
+    #[test]
+    fn test_lost_prior_and_local_clutter_adjust_posterior() {
+        let mm = test_motion_model();
+        let mut tracker = BayesianTracker::new(mm, TrackerConfig::default());
+
+        let t0 = TrackObject::new(1, 10.0, 10.0, 0.0, 0);
+        let dummy_f1 = TrackObject::new(99, 10.0, 10.0, 0.0, 1);
+        tracker.append(vec![t0, dummy_f1]);
+        tracker.initialise().unwrap();
+        tracker.update_active();
+
+        let obs = TrackObject::new(2, 11.0, 10.0, 0.0, 1);
+
+        // Active track (lost = 0) vs lost track (lost = 2) at the same position
+        let mut belief_active = DMatrix::zeros(2, 1);
+        tracker.cost_exact(&mut belief_active, &[obs.clone()]);
+
+        tracker.manager.tracks[0].lost = 2;
+        let mut belief_lost = DMatrix::zeros(2, 1);
+        tracker.cost_exact(&mut belief_lost, &[obs.clone()]);
+
+        assert!(
+            belief_active[(0, 0)] > belief_lost[(0, 0)],
+            "Lost track must have lower link posterior than active track: active={}, lost={}",
+            belief_active[(0, 0)],
+            belief_lost[(0, 0)]
+        );
+
+        // Isolated candidate vs crowded neighborhood (higher local clutter lowers link odds)
+        tracker.manager.tracks[0].lost = 0;
+        let mut crowded = vec![obs];
+        for i in 0..10 {
+            crowded.push(TrackObject::new(10 + i, 25.0 + (i as f64), 25.0, 0.0, 1));
+        }
+        let mut belief_crowded = DMatrix::zeros(crowded.len() + 1, 1);
+        tracker.cost_exact(&mut belief_crowded, &crowded);
+        assert!(
+            belief_active[(0, 0)] > belief_crowded[(0, 0)],
+            "Crowded local clutter must reduce link posterior: isolated={}, crowded={}",
+            belief_active[(0, 0)],
+            belief_crowded[(0, 0)]
+        );
     }
 }

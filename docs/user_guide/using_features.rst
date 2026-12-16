@@ -10,7 +10,7 @@ By default, ``btrack`` uses a :py:class:`btrack.models.MotionModel` to make pred
 However, it is also possible to utilise other features, such as those derived from image data or segmentations during the Bayesian update step.
 
 .. warning::
-  When visual updates are enabled, ``btrack`` scores appearance similarity using a normalized Gaussian Bayes factor (``exp(kappa * (1.0 - mse))`` controlled by ``feature_concentration``). The tracking update does not normalize features automatically, so you should z-score standardize scalar ``regionprops`` features (e.g. ``area``, ``intensity_mean``) before tracking so all features contribute on a comparable scale.
+  When visual updates are enabled, ``btrack`` scores appearance similarity against each tracklet's exponential moving average using a heavy-tailed Gaussian Bayes factor (``exp(kappa * (1.0 - 2*mse / (1.0 + mse)))``, controlled by ``feature_concentration``). The bounded saturation prevents single-frame segmentation outliers from overpowering the motion model and works for both multi-dimensional and single-feature (1D) descriptors. The tracking update does not normalize features automatically, so you should z-score standardize scalar ``regionprops`` features (e.g. ``area``, ``intensity_mean``) before tracking so all features contribute on a comparable scale.
 
 
 Adding features to objects

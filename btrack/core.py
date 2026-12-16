@@ -67,9 +67,11 @@ class BayesianTracker:
 
     We assign new observations to the growing tracklets (linking) by evaluating
     the posterior probability of each potential linkage using a closed-form
-    symmetric joint categorical Bayesian update across all candidate objects [2]_.
-    When visual features are enabled, visual similarity is modeled via a
-    normalized Gaussian Bayes factor (`exp(kappa * (1.0 - mse))`).
+    symmetric joint categorical Bayesian update across all candidate objects [2]_,
+    with dimensionality-consistent clutter scaling and geometric lost-frame
+    survival priors. When visual features are enabled, visual similarity is
+    modeled via a heavy-tailed Gaussian Bayes factor
+    (`exp(kappa * (1.0 - 2*mse / (1.0 + mse)))`).
     The best linkages are those with the highest posterior probability.
     Configurations can be calibrated for anisotropic voxel spacing or arbitrary
     motility scales via :py:func:`btrack.config.scale_config` and

@@ -87,24 +87,27 @@ pub fn multivariate_erf_fast(
     }
 }
 
-/// Precomputed full-covariance eigenbasis parameters for exact rotated `erf` box integration.
+/// Precomputed full-covariance eigenbasis parameters for exact continuous multivariate
+/// Gaussian likelihood evaluation in the principal-axis frame of innovation covariance `S = Q Λ Q^T`.
 ///
-/// For innovation covariance `S = Q Λ Q^T`, rotating the innovation `nu' = Q^T nu` into the
-/// principal-axis frame decouples correlated axes exactly so the box integral `[-accuracy, +accuracy]`
-/// can be evaluated along each principal axis with `inv_denom[i] = 1 / sqrt(2 * lambda_i)`.
+/// Evaluates `(2 * accuracy)^D * N(z; mu, S)`, avoiding both catastrophic floating-point
+/// cancellation in `erf(x + a) - erf(x - a)` at large Mahalanobis distances and artificial
+/// peak saturation for high-confidence (small-variance) tracks, while replacing `2 * D`
+/// `erf()` evaluations with a single `exp()`.
 #[derive(Debug, Clone, Copy)]
 pub struct GaussianLikelihoodParams {
     pub mu: [f64; 3],
     /// Orthonormal eigenvector rows `Q^T` (2x2 used in 2D, 3x3 in 3D).
     pub rot_t: [[f64; 3]; 3],
-    /// `1.0 / (sqrt(lambda_i) * sqrt(2))` along each principal axis.
-    pub inv_denom: [f64; 3],
-    pub accuracy: f64,
+    /// Inverse eigenvalues `1.0 / lambda_i` along each principal axis.
+    pub inv_var: [f64; 3],
+    /// Precomputed normalization factor `(2 * accuracy)^D / ((2 * pi)^(D/2) * sqrt(det(S)))`.
+    pub peak_factor: f64,
     pub is_2d: bool,
 }
 
 /// Precomputes the symmetric eigendecomposition `S = Q Λ Q^T` once per active track for
-/// full-covariance Mahalanobis `erf` likelihood evaluation.
+/// full-covariance continuous Gaussian likelihood evaluation.
 #[inline]
 pub fn precompute_gaussian_params(
     pred: &Prediction,
@@ -113,7 +116,9 @@ pub fn precompute_gaussian_params(
 ) -> GaussianLikelihoodParams {
     let mu = [pred.mu[0], pred.mu[1], pred.mu[2]];
     let mut rot_t = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let mut inv_denom = [0.0; 3];
+    let mut inv_var = [0.0; 3];
+    let acc = accuracy.max(1e-12);
+    let peak_factor;
 
     if is_2d {
         let s00 = pred.covar[(0, 0)].max(1e-12);
@@ -122,8 +127,9 @@ pub fn precompute_gaussian_params(
 
         if s01.abs() <= 1e-12 {
             // Fast path: already diagonal
-            inv_denom[0] = 1.0 / (s00.sqrt() * ROOT_TWO);
-            inv_denom[1] = 1.0 / (s11.sqrt() * ROOT_TWO);
+            inv_var[0] = 1.0 / s00;
+            inv_var[1] = 1.0 / s11;
+            peak_factor = erf(acc / (s00.sqrt() * ROOT_TWO)) * erf(acc / (s11.sqrt() * ROOT_TWO));
         } else {
             // Closed-form 2x2 symmetric eigendecomposition
             let tr = s00 + s11;
@@ -140,8 +146,9 @@ pub fn precompute_gaussian_params(
             rot_t[1][0] = -sin_t;
             rot_t[1][1] = cos_t;
 
-            inv_denom[0] = 1.0 / (lam0.sqrt() * ROOT_TWO);
-            inv_denom[1] = 1.0 / (lam1.sqrt() * ROOT_TWO);
+            inv_var[0] = 1.0 / lam0;
+            inv_var[1] = 1.0 / lam1;
+            peak_factor = erf(acc / (lam0.sqrt() * ROOT_TWO)) * erf(acc / (lam1.sqrt() * ROOT_TWO));
         }
     } else {
         let s00 = pred.covar[(0, 0)].max(1e-12);
@@ -152,36 +159,40 @@ pub fn precompute_gaussian_params(
         let s12 = 0.5 * (pred.covar[(1, 2)] + pred.covar[(2, 1)]);
 
         if s01.abs() <= 1e-12 && s02.abs() <= 1e-12 && s12.abs() <= 1e-12 {
-            inv_denom[0] = 1.0 / (s00.sqrt() * ROOT_TWO);
-            inv_denom[1] = 1.0 / (s11.sqrt() * ROOT_TWO);
-            inv_denom[2] = 1.0 / (s22.sqrt() * ROOT_TWO);
+            inv_var[0] = 1.0 / s00;
+            inv_var[1] = 1.0 / s11;
+            inv_var[2] = 1.0 / s22;
+            peak_factor = erf(acc / (s00.sqrt() * ROOT_TWO))
+                * erf(acc / (s11.sqrt() * ROOT_TWO))
+                * erf(acc / (s22.sqrt() * ROOT_TWO));
         } else {
             let s = nalgebra::Matrix3::new(s00, s01, s02, s01, s11, s12, s02, s12, s22);
             let eig = s.symmetric_eigen();
+            let mut pf = 1.0;
             for i in 0..3 {
                 let lam = eig.eigenvalues[i].max(1e-12);
-                inv_denom[i] = 1.0 / (lam.sqrt() * ROOT_TWO);
+                inv_var[i] = 1.0 / lam;
+                pf *= erf(acc / (lam.sqrt() * ROOT_TWO));
                 // Column i of Q is row i of Q^T
                 rot_t[i][0] = eig.eigenvectors[(0, i)];
                 rot_t[i][1] = eig.eigenvectors[(1, i)];
                 rot_t[i][2] = eig.eigenvectors[(2, i)];
             }
+            peak_factor = pf;
         }
     }
 
     GaussianLikelihoodParams {
         mu,
         rot_t,
-        inv_denom,
-        accuracy,
+        inv_var,
+        peak_factor,
         is_2d,
     }
 }
 
-/// Evaluates the full-covariance rotated `erf` box integral in the principal-axis frame of `S_t`.
-///
-/// Reduces identically to `multivariate_erf_fast` when `S_t` is diagonal, and captures full
-/// off-diagonal covariance correlations when `S_t` is anisotropic.
+/// Evaluates the full-covariance continuous Gaussian likelihood scaled by reference box volume
+/// `(2 * accuracy)^D * N(z; mu, S)` using the precomputed eigenbasis of `S_t`.
 #[inline]
 pub fn multivariate_gaussian_likelihood(
     params: &GaussianLikelihoodParams,
@@ -189,26 +200,21 @@ pub fn multivariate_gaussian_likelihood(
 ) -> f64 {
     let dx = obj_pos[0] - params.mu[0];
     let dy = obj_pos[1] - params.mu[1];
-    let acc = params.accuracy;
 
-    let phi = if params.is_2d {
+    let d2 = if params.is_2d {
         let u0 = params.rot_t[0][0] * dx + params.rot_t[0][1] * dy;
         let u1 = params.rot_t[1][0] * dx + params.rot_t[1][1] * dy;
-        let p0 = 0.5 * (erf((u0 + acc) * params.inv_denom[0]) - erf((u0 - acc) * params.inv_denom[0]));
-        let p1 = 0.5 * (erf((u1 + acc) * params.inv_denom[1]) - erf((u1 - acc) * params.inv_denom[1]));
-        p0 * p1
+        u0 * u0 * params.inv_var[0] + u1 * u1 * params.inv_var[1]
     } else {
         let dz = obj_pos[2] - params.mu[2];
         let u0 = params.rot_t[0][0] * dx + params.rot_t[0][1] * dy + params.rot_t[0][2] * dz;
         let u1 = params.rot_t[1][0] * dx + params.rot_t[1][1] * dy + params.rot_t[1][2] * dz;
         let u2 = params.rot_t[2][0] * dx + params.rot_t[2][1] * dy + params.rot_t[2][2] * dz;
-        let p0 = 0.5 * (erf((u0 + acc) * params.inv_denom[0]) - erf((u0 - acc) * params.inv_denom[0]));
-        let p1 = 0.5 * (erf((u1 + acc) * params.inv_denom[1]) - erf((u1 - acc) * params.inv_denom[1]));
-        let p2 = 0.5 * (erf((u2 + acc) * params.inv_denom[2]) - erf((u2 - acc) * params.inv_denom[2]));
-        p0 * p1 * p2
+        u0 * u0 * params.inv_var[0] + u1 * u1 * params.inv_var[1] + u2 * u2 * params.inv_var[2]
     };
 
-    if phi.is_finite() { phi } else { 0.0 }
+    let val = params.peak_factor * (-0.5 * d2).exp();
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Computes the Euclidean L2 norm of a feature slice.
@@ -217,14 +223,15 @@ pub fn feature_norm(f: &[f64]) -> f64 {
     f.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }
 
-/// Computes a normalized Gaussian Bayesian likelihood ratio (Bayes factor) for
+/// Computes a heavy-tailed Gaussian Bayesian likelihood ratio (Bayes factor) for
 /// standardized scalar features:
-/// `exp(kappa * (1.0 - mean_squared_diff(f1, f2)))`.
+/// `exp(kappa * (1.0 - 2.0 * mse / (1.0 + mse)))`.
 ///
 /// * Matching features (`mse < 1.0`) yield a Bayes factor `> 1.0` (evidence *for* linking),
 ///   avoiding the systematic bias toward `lost` of unnormalized densities `<= 1.0`.
 /// * Neutral crossover at `mse == 1.0` yields `1.0`.
-/// * Mismatched features (`mse > 1.0`) yield `< 1.0` (evidence *against* linking).
+/// * Mismatched features (`mse > 1.0`) yield `< 1.0` (evidence *against* linking), with
+///   saturation in `(-kappa, +kappa]` so single-frame outliers cannot overpower motion.
 /// * Missing or mismatched-length features return `1.0` (neutral evidence).
 #[inline]
 pub fn gaussian_feature_bayes_factor(f1: &[f64], f2: &[f64], kappa: f64) -> f64 {
@@ -241,7 +248,11 @@ pub fn gaussian_feature_bayes_factor(f1: &[f64], f2: &[f64], kappa: f64) -> f64 
         })
         .sum();
     let mse = sq_sum / (f1.len() as f64);
-    (kappa * (1.0 - mse)).exp()
+    // Heavy-tailed saturation maps mse in [0, inf) smoothly to [0, 2) with exact fixed points
+    // at 0 -> 0 and 1 -> 1, preventing single-frame segmentation outliers from overpowering
+    // the Kalman motion likelihood.
+    let bounded_mse = (2.0 * mse) / (1.0 + mse);
+    (kappa * (1.0 - bounded_mse)).exp()
 }
 
 /// Computes an isotropic Gaussian feature likelihood ratio:
@@ -497,5 +508,18 @@ mod tests {
             p_major > p_minor * 5.0,
             "Full-covariance Gaussian must strongly prefer major axis: major={p_major}, minor={p_minor}"
         );
+    }
+
+    #[test]
+    fn test_continuous_gaussian_avoids_erf_tail_cancellation() {
+        let mu = DVector::from_vec(vec![0.0, 0.0, 0.0]);
+        let cov = DMatrix::identity(3, 3);
+        let pred = Prediction::new(mu, cov);
+        let params = precompute_gaussian_params(&pred, 1.0, true);
+
+        // At 10 sigma, erf((10+1)/sqrt(2)) - erf((10-1)/sqrt(2)) cancels to 0.0 in f64,
+        // whereas continuous Gaussian remains strictly positive and finite.
+        let p_far = multivariate_gaussian_likelihood(&params, &[10.0, 0.0, 0.0]);
+        assert!(p_far > 0.0 && p_far.is_finite(), "Expected strictly positive tail, got {p_far}");
     }
 }

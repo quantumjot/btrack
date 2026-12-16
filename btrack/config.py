@@ -64,10 +64,10 @@ class TrackerConfig(BaseModel):
         correspond to named features found in the properties of each
         `:py:class:btrack.btypes.PyTrackObject` in the dataset.
     feature_concentration : float, default = 3.0
-        The concentration parameter (kappa) for the normalized Gaussian visual
-        feature Bayes factor `exp(kappa * (1.0 - mse))` during visual tracking
-        updates. Controls visual feature selectivity (for z-scored scalar
-        features, values around `0.5`-`1.5` work well).
+        The concentration parameter (kappa) for the heavy-tailed Gaussian visual
+        feature Bayes factor `exp(kappa * (1.0 - 2*mse / (1.0 + mse)))` during
+        visual tracking updates. Controls visual feature selectivity (for z-scored
+        scalar features, values around `0.5`-`1.0` work well).
     tracking_updates : list
         A list of feature modalities to be used for tracking, such as MOTION
         (Kalman filter spatial prediction) or VISUAL (Gaussian appearance similarity).

@@ -363,6 +363,8 @@ class BayesianTracker:
             model.max_lost,
             model.prob_not_assign,
         )
+        if model.imm_p_switch > 0.0:
+            self._lib.set_imm(self._engine, model.imm_p_switch)
 
     def _object_model(self, model: models.ObjectModel) -> None:
         """Set a new object model. Must be of type ObjectModel, either loaded

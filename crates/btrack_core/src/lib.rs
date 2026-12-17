@@ -599,6 +599,11 @@ impl PyBayesianTracker {
         Ok(())
     }
 
+    #[pyo3(signature = (p_switch=0.15))]
+    fn set_imm(&mut self, p_switch: f64) {
+        self.inner.motion_model.enable_imm(p_switch);
+    }
+
     #[pyo3(signature = (n_steps=None))]
     fn step(&mut self, n_steps: Option<usize>) -> PyResult<PyTrackingInfo> {
         let n = n_steps.unwrap_or(1);

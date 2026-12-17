@@ -5,7 +5,8 @@ use nalgebra::{DMatrix, DVector, SMatrix, SVector, Vector3};
 use crate::types::{Prediction, TrackObject};
 
 /// Internal storage for Kalman filter matrices, providing a stack-allocated fast path
-/// for the standard 6-state / 3-measurement model and a dynamic fallback for arbitrary dimensions.
+/// for the standard 6-state / 3-measurement model, a 2-mode CV+RW IMM fast path,
+/// and a dynamic fallback for arbitrary dimensions.
 #[derive(Debug, Clone)]
 enum KalmanStorage {
     Fixed6x3 {
@@ -15,6 +16,24 @@ enum KalmanStorage {
         q: SMatrix<f64, 6, 6>,
         r: SMatrix<f64, 3, 3>,
         x_hat: SVector<f64, 6>,
+    },
+    ImmFixed6x3 {
+        a_cv: SMatrix<f64, 6, 6>,
+        a_rw: SMatrix<f64, 6, 6>,
+        h: SMatrix<f64, 3, 6>,
+        q_cv: SMatrix<f64, 6, 6>,
+        q_rw: SMatrix<f64, 6, 6>,
+        r: SMatrix<f64, 3, 3>,
+        x_cv: SVector<f64, 6>,
+        p_cv: SMatrix<f64, 6, 6>,
+        x_rw: SVector<f64, 6>,
+        p_rw: SMatrix<f64, 6, 6>,
+        mu_cv: f64,
+        mu_rw: f64,
+        p_switch: f64,
+        /// Moment-matched combined state `(x_hat, P)` for `predict()` and RTS smoothing.
+        x_hat: SVector<f64, 6>,
+        p: SMatrix<f64, 6, 6>,
     },
     Dynamic {
         a: DMatrix<f64>,
@@ -102,6 +121,88 @@ impl MotionModel {
         }
     }
 
+    /// Converts a `Fixed6x3` constant-velocity motion model into a 2-mode
+    /// Interacting Multiple Model (IMM) filter switching between Constant-Velocity (CV)
+    /// and Random-Walk / Brownian Diffusion (RW) with symmetric switching probability `p_switch`.
+    pub fn enable_imm(&mut self, p_switch: f64) {
+        let p_sw = p_switch.clamp(0.01, 0.49);
+        if let KalmanStorage::Fixed6x3 { a, h, p, q, r, x_hat } = self.storage.clone() {
+            // Random-Walk transition: position persists, velocity resets to 0
+            let mut a_rw = SMatrix::<f64, 6, 6>::zeros();
+            a_rw[(0, 0)] = 1.0;
+            a_rw[(1, 1)] = 1.0;
+            a_rw[(2, 2)] = 1.0;
+
+            // Random-Walk process noise: absorb 1-step velocity variance into position diffusion
+            let mut q_rw = q;
+            for d in 0..3 {
+                q_rw[(d, d)] = q[(d, d)] + q[(d + 3, d + 3)];
+                q_rw[(d, d + 3)] = 0.0;
+                q_rw[(d + 3, d)] = 0.0;
+            }
+
+            self.storage = KalmanStorage::ImmFixed6x3 {
+                a_cv: a,
+                a_rw,
+                h,
+                q_cv: q,
+                q_rw,
+                r,
+                x_cv: x_hat,
+                p_cv: p,
+                x_rw: x_hat,
+                p_rw: p,
+                mu_cv: 0.5,
+                mu_rw: 0.5,
+                p_switch: p_sw,
+                x_hat,
+                p,
+            };
+        }
+    }
+
+    /// Returns the current IMM mode probabilities `(mu_cv, mu_rw)` if IMM is active.
+    pub fn imm_mode_probs(&self) -> Option<(f64, f64)> {
+        match &self.storage {
+            KalmanStorage::ImmFixed6x3 { mu_cv, mu_rw, .. } => Some((*mu_cv, *mu_rw)),
+            _ => None,
+        }
+    }
+
+    /// Computes IMM interaction/mixing step for 2 modes (CV=0, RW=1).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    fn imm_mix(
+        x_cv: &SVector<f64, 6>,
+        p_cv: &SMatrix<f64, 6, 6>,
+        x_rw: &SVector<f64, 6>,
+        p_rw: &SMatrix<f64, 6, 6>,
+        mu_cv: f64,
+        mu_rw: f64,
+        p_switch: f64,
+    ) -> (f64, f64, SVector<f64, 6>, SMatrix<f64, 6, 6>, SVector<f64, 6>, SMatrix<f64, 6, 6>) {
+        let stay = 1.0 - p_switch;
+        let c_cv = (stay * mu_cv + p_switch * mu_rw).max(1e-12);
+        let c_rw = (p_switch * mu_cv + stay * mu_rw).max(1e-12);
+
+        let w00 = (stay * mu_cv) / c_cv;
+        let w10 = (p_switch * mu_rw) / c_cv;
+        let w01 = (p_switch * mu_cv) / c_rw;
+        let w11 = (stay * mu_rw) / c_rw;
+
+        let x0_cv = *x_cv * w00 + *x_rw * w10;
+        let d00 = *x_cv - x0_cv;
+        let d10 = *x_rw - x0_cv;
+        let p0_cv = (*p_cv + d00 * d00.transpose()) * w00 + (*p_rw + d10 * d10.transpose()) * w10;
+
+        let x0_rw = *x_cv * w01 + *x_rw * w11;
+        let d01 = *x_cv - x0_rw;
+        let d11 = *x_rw - x0_rw;
+        let p0_rw = (*p_cv + d01 * d01.transpose()) * w01 + (*p_rw + d11 * d11.transpose()) * w11;
+
+        (c_cv, c_rw, x0_cv, p0_cv, x0_rw, p0_rw)
+    }
+
     /// Sets the initial state position from an observation.
     pub fn setup(&mut self, obj: &TrackObject) {
         match &mut self.storage {
@@ -109,6 +210,22 @@ impl MotionModel {
                 x_hat[0] = obj.x;
                 x_hat[1] = obj.y;
                 x_hat[2] = obj.z;
+            }
+            KalmanStorage::ImmFixed6x3 {
+                x_cv,
+                x_rw,
+                x_hat,
+                mu_cv,
+                mu_rw,
+                ..
+            } => {
+                for v in [x_cv, x_rw, x_hat] {
+                    v[0] = obj.x;
+                    v[1] = obj.y;
+                    v[2] = obj.z;
+                }
+                *mu_cv = 0.5;
+                *mu_rw = 0.5;
             }
             KalmanStorage::Dynamic { x_hat, .. } => {
                 if self.states >= 3 {
@@ -130,7 +247,8 @@ impl MotionModel {
     /// Returns the current filtered state estimate `(x_hat, P)`.
     pub fn predict(&self) -> Prediction {
         match &self.storage {
-            KalmanStorage::Fixed6x3 { x_hat, p, .. } => Prediction::new(
+            KalmanStorage::Fixed6x3 { x_hat, p, .. }
+            | KalmanStorage::ImmFixed6x3 { x_hat, p, .. } => Prediction::new(
                 DVector::from_column_slice(x_hat.as_slice()),
                 DMatrix::from_column_slice(6, 6, p.as_slice()),
             ),
@@ -160,6 +278,47 @@ impl MotionModel {
                 Prediction::new(
                     DVector::from_column_slice(z_pred.as_slice()),
                     DMatrix::from_column_slice(3, 3, s.as_slice()),
+                )
+            }
+            KalmanStorage::ImmFixed6x3 {
+                a_cv,
+                a_rw,
+                h,
+                q_cv,
+                q_rw,
+                r,
+                x_cv,
+                p_cv,
+                x_rw,
+                p_rw,
+                mu_cv,
+                mu_rw,
+                p_switch,
+                ..
+            } => {
+                let (c_cv, c_rw, x0_cv, p0_cv, x0_rw, p0_rw) =
+                    Self::imm_mix(x_cv, p_cv, x_rw, p_rw, *mu_cv, *mu_rw, *p_switch);
+                let h_t = h.transpose();
+
+                let xp_cv = *a_cv * x0_cv;
+                let pp_cv = *a_cv * p0_cv * a_cv.transpose() + *q_cv;
+                let z_cv = *h * xp_cv;
+                let s_cv = *h * pp_cv * h_t + *r;
+
+                let xp_rw = *a_rw * x0_rw;
+                let pp_rw = *a_rw * p0_rw * a_rw.transpose() + *q_rw;
+                let z_rw = *h * xp_rw;
+                let s_rw = *h * pp_rw * h_t + *r;
+
+                let z_mix = z_cv * c_cv + z_rw * c_rw;
+                let dz_cv = z_cv - z_mix;
+                let dz_rw = z_rw - z_mix;
+                let s_mix = (s_cv + dz_cv * dz_cv.transpose()) * c_cv
+                    + (s_rw + dz_rw * dz_rw.transpose()) * c_rw;
+
+                Prediction::new(
+                    DVector::from_column_slice(z_mix.as_slice()),
+                    DMatrix::from_column_slice(3, 3, s_mix.as_slice()),
                 )
             }
             KalmanStorage::Dynamic {
@@ -207,6 +366,40 @@ impl MotionModel {
                     *p = *a * *p * a_t + *q;
                 }
             }
+            KalmanStorage::ImmFixed6x3 {
+                a_cv,
+                a_rw,
+                q_cv,
+                q_rw,
+                x_cv,
+                p_cv,
+                x_rw,
+                p_rw,
+                mu_cv,
+                mu_rw,
+                p_switch,
+                x_hat,
+                p,
+                ..
+            } => {
+                let a_cv_t = a_cv.transpose();
+                let a_rw_t = a_rw.transpose();
+                for _ in 0..n_steps {
+                    let (c_cv, c_rw, x0_cv, p0_cv, x0_rw, p0_rw) =
+                        Self::imm_mix(x_cv, p_cv, x_rw, p_rw, *mu_cv, *mu_rw, *p_switch);
+                    *x_cv = *a_cv * x0_cv;
+                    *p_cv = *a_cv * p0_cv * a_cv_t + *q_cv;
+                    *x_rw = *a_rw * x0_rw;
+                    *p_rw = *a_rw * p0_rw * a_rw_t + *q_rw;
+                    *mu_cv = c_cv;
+                    *mu_rw = c_rw;
+                    *x_hat = *x_cv * *mu_cv + *x_rw * *mu_rw;
+                    let d_cv = *x_cv - *x_hat;
+                    let d_rw = *x_rw - *x_hat;
+                    *p = (*p_cv + d_cv * d_cv.transpose()) * *mu_cv
+                        + (*p_rw + d_rw * d_rw.transpose()) * *mu_rw;
+                }
+            }
             KalmanStorage::Dynamic { a, p, q, x_hat, .. } => {
                 let a_t = a.transpose();
                 for _ in 0..n_steps {
@@ -227,6 +420,25 @@ impl MotionModel {
                     x = *a * x;
                 }
                 let z = *h * x;
+                Vector3::new(z[0], z[1], z[2])
+            }
+            KalmanStorage::ImmFixed6x3 {
+                a_cv,
+                a_rw,
+                h,
+                x_cv,
+                x_rw,
+                mu_cv,
+                mu_rw,
+                ..
+            } => {
+                let mut xc = *x_cv;
+                let mut xr = *x_rw;
+                for _ in 0..n_steps {
+                    xc = *a_cv * xc;
+                    xr = *a_rw * xr;
+                }
+                let z = *h * (xc * *mu_cv + xr * *mu_rw);
                 Vector3::new(z[0], z[1], z[2])
             }
             KalmanStorage::Dynamic { a, h, x_hat, .. } => {
@@ -258,7 +470,10 @@ impl MotionModel {
         let mut smoothed = filtered.to_vec();
 
         match &self.storage {
-            KalmanStorage::Fixed6x3 { a, q, .. } => {
+            KalmanStorage::Fixed6x3 { a, q, .. }
+            | KalmanStorage::ImmFixed6x3 {
+                a_cv: a, q_cv: q, ..
+            } => {
                 let a_t = a.transpose();
                 for k in (0..(n - 1)).rev() {
                     let dt = dts[k].max(1);
@@ -369,6 +584,97 @@ impl MotionModel {
                 let i_kh = SMatrix::<f64, 6, 6>::identity() - k * *h;
                 *p = i_kh * p_pred * i_kh.transpose() + k * *r * k.transpose();
                 *x_hat = x_hat_new;
+            }
+            KalmanStorage::ImmFixed6x3 {
+                a_cv,
+                a_rw,
+                h,
+                q_cv,
+                q_rw,
+                r,
+                x_cv,
+                p_cv,
+                x_rw,
+                p_rw,
+                mu_cv,
+                mu_rw,
+                p_switch,
+                x_hat,
+                p,
+            } => {
+                let prev_x = *x_hat;
+                let (c_cv, c_rw, x0_cv, p0_cv, x0_rw, p0_rw) =
+                    Self::imm_mix(x_cv, p_cv, x_rw, p_rw, *mu_cv, *mu_rw, *p_switch);
+
+                let xp_cv = *a_cv * x0_cv;
+                let pp_cv = *a_cv * p0_cv * a_cv.transpose() + *q_cv;
+                let xp_rw = *a_rw * x0_rw;
+                let pp_rw = *a_rw * p0_rw * a_rw.transpose() + *q_rw;
+
+                if obj.dummy {
+                    *x_cv = xp_cv;
+                    *p_cv = pp_cv;
+                    *x_rw = xp_rw;
+                    *p_rw = pp_rw;
+                    *mu_cv = c_cv;
+                    *mu_rw = c_rw;
+                } else {
+                    let h_t = h.transpose();
+                    let z = Vector3::new(obj.x, obj.y, obj.z);
+                    let eye6 = SMatrix::<f64, 6, 6>::identity();
+
+                    let update_mode = |xp: SVector<f64, 6>,
+                                           pp: SMatrix<f64, 6, 6>|
+                     -> (SVector<f64, 6>, SMatrix<f64, 6, 6>, f64) {
+                        let s = *h * pp * h_t + *r;
+                        let Some(s_inv) = s.try_inverse() else {
+                            return (xp, pp, 1e-30);
+                        };
+                        let innov = z - *h * xp;
+                        let d2 = innov.dot(&(s_inv * innov)).max(0.0);
+                        let det = s.determinant().max(1e-30);
+                        let lik = (det.sqrt().recip()) * (-0.5 * d2).exp();
+
+                        let k = pp * h_t * s_inv;
+                        let xn = xp + k * innov;
+                        let i_kh = eye6 - k * *h;
+                        let pn = i_kh * pp * i_kh.transpose() + k * *r * k.transpose();
+                        (xn, pn, lik.max(1e-300))
+                    };
+
+                    let (xn_cv, pn_cv, lik_cv) = update_mode(xp_cv, pp_cv);
+                    let (xn_rw, pn_rw, lik_rw) = update_mode(xp_rw, pp_rw);
+
+                    *x_cv = xn_cv;
+                    *p_cv = pn_cv;
+                    *x_rw = xn_rw;
+                    *p_rw = pn_rw;
+
+                    let num_cv = c_cv * lik_cv;
+                    let num_rw = c_rw * lik_rw;
+                    let denom = num_cv + num_rw;
+                    if denom > 0.0 && denom.is_finite() {
+                        *mu_cv = (num_cv / denom).clamp(0.01, 0.99);
+                        *mu_rw = 1.0 - *mu_cv;
+                    } else {
+                        *mu_cv = c_cv;
+                        *mu_rw = c_rw;
+                    }
+                }
+
+                *x_hat = *x_cv * *mu_cv + *x_rw * *mu_rw;
+                let d_cv = *x_cv - *x_hat;
+                let d_rw = *x_rw - *x_hat;
+                *p = (*p_cv + d_cv * d_cv.transpose()) * *mu_cv
+                    + (*p_rw + d_rw * d_rw.transpose()) * *mu_rw;
+
+                if !obj.dummy {
+                    self.motion_vector = Vector3::new(
+                        x_hat[0] - prev_x[0],
+                        x_hat[1] - prev_x[1],
+                        x_hat[2] - prev_x[2],
+                    );
+                }
             }
             KalmanStorage::Dynamic {
                 a,
@@ -594,5 +900,46 @@ mod tests {
         );
         // Smoothed variance at t=1 must be strictly smaller than forward-filtered variance
         assert!(smoothed[1].covar[(0, 0)] < filtered[1].covar[(0, 0)]);
+    }
+
+    #[test]
+    fn test_imm_switches_between_cv_and_rw() {
+        let mut a = DMatrix::identity(6, 6);
+        a[(0, 3)] = 1.0;
+        a[(1, 4)] = 1.0;
+        a[(2, 5)] = 1.0;
+
+        let mut h = DMatrix::zeros(3, 6);
+        h[(0, 0)] = 1.0;
+        h[(1, 1)] = 1.0;
+        h[(2, 2)] = 1.0;
+
+        let p = DMatrix::identity(6, 6) * 25.0;
+        let r = DMatrix::identity(3, 3) * 1.0;
+        let q = DMatrix::identity(6, 6) * 2.0;
+
+        let mut model = MotionModel::new(a, h, p, r, q);
+        model.enable_imm(0.15);
+        model.setup(&TrackObject::new(0, 0.0, 0.0, 0.0, 0));
+
+        // Phase 1: persistent constant velocity (+10 px/frame) -> CV mode should dominate
+        for t in 1..=8 {
+            model.update(&TrackObject::new(t as i64, (t * 10) as f64, 0.0, 0.0, t));
+        }
+        let (mu_cv_fast, _mu_rw_fast) = model.imm_mode_probs().unwrap();
+        assert!(
+            mu_cv_fast > 0.75,
+            "Expected CV mode to dominate on persistent linear motion, got mu_cv={mu_cv_fast}"
+        );
+
+        // Phase 2: abrupt arrest (cell stops at x=80) -> RW mode should take over
+        for t in 9..=14 {
+            model.update(&TrackObject::new(t as i64, 80.0, 0.0, 0.0, t));
+        }
+        let (_mu_cv_stop, mu_rw_stop) = model.imm_mode_probs().unwrap();
+        assert!(
+            mu_rw_stop > 0.65,
+            "Expected RW mode to dominate after abrupt arrest, got mu_rw={mu_rw_stop}"
+        );
     }
 }

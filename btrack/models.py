@@ -47,6 +47,11 @@ class MotionModel(BaseModel):
         Number of frames without observation before marking as lost.
     prob_not_assign : float
         The default probability to not assign a track.
+    imm_p_switch : float, default=0.0
+        If > 0, enables a 2-mode Interacting Multiple Model (IMM) Kalman filter
+        switching between Constant-Velocity (CV) and Random-Walk (RW) dynamics
+        with symmetric mode-switching probability ``imm_p_switch`` (recommended:
+        ``0.15``). Set to ``0.0`` for standard single-model CV Kalman filtering.
 
     Notes
     -----
@@ -87,6 +92,7 @@ class MotionModel(BaseModel):
     accuracy: float = 2.0
     max_lost: int = constants.MAX_LOST
     prob_not_assign: float = constants.PROB_NOT_ASSIGN
+    imm_p_switch: float = 0.0
     name: str = "Default"
 
     @field_validator("A", "H", "P", "R", "G", "Q", mode="before")

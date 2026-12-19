@@ -234,11 +234,14 @@ def scale_config(
     return scaled
 
 
-def estimate_config(  # noqa: PLR0912, PLR0915
+def estimate_config(  # noqa: PLR0912, PLR0913, PLR0915
     objects: list,
     base_config: TrackerConfig | None = None,
     scale: tuple[float, ...] | None = None,
     max_frame_pairs: int = 60,
+    *,
+    enable_imm: bool = True,
+    imm_p_switch: float = 0.15,
 ) -> TrackerConfig:
     """Estimate a scale-adapted `TrackerConfig` directly from object localizations.
 
@@ -261,6 +264,11 @@ def estimate_config(  # noqa: PLR0912, PLR0915
         is also applied via `scale_config`.
     max_frame_pairs : int, default=60
         Maximum number of consecutive frame pairs sampled for speed on long movies.
+    enable_imm : bool, default=True
+        Enable the 2-mode CV+RW Interacting Multiple Model (IMM) Kalman filter
+        to adapt between persistent migration and diffusive/arrested motion.
+    imm_p_switch : float, default=0.15
+        Symmetric CV <-> RW mode-switching probability when ``enable_imm=True``.
 
     Returns
     -------
@@ -362,6 +370,7 @@ def estimate_config(  # noqa: PLR0912, PLR0915
         mm.Q = np.array(mm.Q, dtype=np.float64) * s2
         mm.P = np.array(mm.P, dtype=np.float64) * s2
         mm.R = np.array(mm.R, dtype=np.float64) * s2
+        mm.imm_p_switch = float(imm_p_switch) if enable_imm else 0.0
 
     if cfg.hypothesis_model is not None:
         hm = cfg.hypothesis_model

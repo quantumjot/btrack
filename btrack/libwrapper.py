@@ -91,6 +91,10 @@ class RustLibraryWrapper:
             float(prob_not_assign),
         )
 
+    def set_imm(self, engine: _btrack_core.BayesianTracker, p_switch: float) -> None:
+        """Enable 2-mode CV+RW IMM Kalman filter with switching prob `p_switch`."""
+        engine.set_imm(float(p_switch))
+
     def model(
         self,
         engine: _btrack_core.BayesianTracker,
